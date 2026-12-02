@@ -26,6 +26,7 @@ type Config struct {
 	TableName      string        `yaml:"table_name"`
 	TTL            time.Duration `yaml:"ttl"`
 	PullerSyncTime time.Duration `yaml:"puller_sync_time"`
+	MaxCasBackoff  time.Duration `yaml:"max_cas_backoff"`
 	MaxCasRetries  int           `yaml:"max_cas_retries"`
 	Timeout        time.Duration `yaml:"timeout"`
 }
@@ -36,6 +37,7 @@ type Client struct {
 	ddbMetrics     *dynamodbMetrics
 	logger         log.Logger
 	pullerSyncTime time.Duration
+	maxCasBackoff  time.Duration
 	backoffConfig  backoff.Config
 
 	staleDataLock sync.RWMutex
@@ -54,7 +56,8 @@ func (cfg *Config) RegisterFlags(f *flag.FlagSet, prefix string) {
 	f.StringVar(&cfg.TableName, prefix+"dynamodb.table-name", "", "Table name to use on dynamodb.")
 	f.DurationVar(&cfg.TTL, prefix+"dynamodb.ttl-time", 0, "Time to expire items on dynamodb.")
 	f.DurationVar(&cfg.PullerSyncTime, prefix+"dynamodb.puller-sync-time", 60*time.Second, "Time to refresh local ring with information on dynamodb.")
-	f.IntVar(&cfg.MaxCasRetries, prefix+"dynamodb.max-cas-retries", maxCasRetries, "Maximum number of retries for DDB KV CAS.")
+	f.DurationVar(&cfg.MaxCasBackoff, prefix+"dynamodb.max-cas-backoff", 0, "Maximum backoff for DDB KV CAS. Use 0 to follow the puller sync time, or a duration of at least 1s.")
+	f.IntVar(&cfg.MaxCasRetries, prefix+"dynamodb.max-cas-retries", maxCasRetries, "DDB KV CAS backoff retry limit. Use 0 for unlimited retries.")
 	f.DurationVar(&cfg.Timeout, prefix+"dynamodb.timeout", 2*time.Minute, "Timeout of dynamoDbClient requests. Default is 2m.")
 }
 
@@ -83,6 +86,7 @@ func NewClient(cfg Config, cc codec.Codec, logger log.Logger, registerer prometh
 		logger:         ddbLog(logger),
 		ddbMetrics:     ddbMetrics,
 		pullerSyncTime: cfg.PullerSyncTime,
+		maxCasBackoff:  cfg.MaxCasBackoff,
 		staleData:      make(map[string]staleData),
 		backoffConfig:  backoffConfig,
 	}
@@ -137,7 +141,11 @@ func (c *Client) Delete(ctx context.Context, key string) error {
 }
 
 func (c *Client) CAS(ctx context.Context, key string, f func(in any) (out any, retry bool, err error)) error {
-	bo := backoff.New(ctx, c.backoffConfig)
+	cfg := c.backoffConfig
+	if c.maxCasBackoff != 0 {
+		cfg.MaxBackoff = c.maxCasBackoff
+	}
+	bo := backoff.New(ctx, cfg)
 	for bo.Ongoing() {
 		c.ddbMetrics.dynamodbCasAttempts.Inc()
 		resp, _, err := c.kv.Query(ctx, dynamodbKey{primaryKey: key}, false)

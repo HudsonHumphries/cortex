@@ -94,6 +94,9 @@ func validateConfigInput(cfg Config) error {
 	if len(cfg.TableName) < 3 {
 		return fmt.Errorf("invalid dynamodb table name: %s", cfg.TableName)
 	}
+	if cfg.MaxCasBackoff != 0 && cfg.MaxCasBackoff < time.Second {
+		return fmt.Errorf("dynamodb max CAS backoff must be 0 or at least 1s, got %s", cfg.MaxCasBackoff)
+	}
 	return nil
 }
 

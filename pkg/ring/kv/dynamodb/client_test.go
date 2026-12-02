@@ -2,7 +2,9 @@ package dynamodb
 
 import (
 	"context"
+	"flag"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-kit/log"
@@ -26,6 +28,118 @@ var (
 	}
 	defaultPullTime = 60 * time.Second
 )
+
+func TestCASRetrySettings(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		flags      []string
+		attempts   int
+		plateauMin time.Duration
+		plateauMax time.Duration
+		pullTime   time.Duration
+	}{
+		{"defaults", nil, 10, 32 * time.Second, 60 * time.Second, 60 * time.Second},
+		{"custom puller", []string{"-dynamodb.puller-sync-time=17s"}, 10, 16 * time.Second, 17 * time.Second, 17 * time.Second},
+		{"five second cap", []string{"-dynamodb.max-cas-backoff=5s"}, 10, 4 * time.Second, 5 * time.Second, 60 * time.Second},
+		{"unlimited", []string{"-dynamodb.max-cas-backoff=5s", "-dynamodb.max-cas-retries=0"}, 13, 4 * time.Second, 5 * time.Second, 60 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var cfg Config
+			fs := flag.NewFlagSet("ring", flag.ContinueOnError)
+			cfg.RegisterFlags(fs, "")
+			require.NoError(t, fs.Parse(tc.flags))
+			cfg.TableName = "test"
+			cfg.Region = "us-west-2"
+			cc := &CodecMock{}
+			desc := &DescMock{}
+			cc.On("DecodeMultiKey").Return(desc, nil)
+			desc.On("Clone").Return(desc)
+			c, err := NewClient(cfg, cc, TestLogger{}, prometheus.NewRegistry())
+			require.NoError(t, err)
+			ddb := NewDynamodbClientMock()
+			ddb.On("Query").Return(map[string]dynamodbItem{}, nil)
+			if tc.attempts == 13 {
+				desc.On("FindDifference", desc).Return(desc, []string{}, nil).Once()
+				data := []byte("tokens")
+				cc.On("EncodeMultiKey").Return(map[string][]byte{"ingester": data}, nil).Once()
+				put := map[dynamodbKey]dynamodbItem{
+					{primaryKey: key, sortKey: "ingester"}: {data: data, version: 0},
+				}
+				ddb.On("Batch", mock.Anything, put, []dynamodbKey{}).Return(false, nil).Once()
+			}
+			c.kv = ddb
+
+			synctest.Test(t, func(t *testing.T) {
+				var previous time.Time
+				var attempts int
+				err := c.CAS(t.Context(), key, func(any) (any, bool, error) {
+					if attempts > 0 {
+						wait := time.Since(previous)
+						lo := min(time.Second<<(attempts-1), tc.plateauMin)
+						require.GreaterOrEqual(t, wait, lo)
+						require.Less(t, wait, min(2*lo, tc.plateauMax))
+					}
+					previous = time.Now()
+					attempts++
+					if attempts == 13 {
+						return desc, true, nil
+					}
+					return nil, true, errors.New("waiting for tokens")
+				})
+				require.Equal(t, tc.attempts, attempts)
+				if tc.attempts == 13 {
+					require.NoError(t, err)
+				} else {
+					require.Error(t, err)
+				}
+			})
+			ddb.AssertExpectations(t)
+			require.Equal(t, tc.pullTime, c.pullerSyncTime)
+		})
+	}
+}
+
+func TestCASBackoffRejectsCapBelowMin(t *testing.T) {
+	for _, cap := range []string{"500ms", "-1s"} {
+		var cfg Config
+		fs := flag.NewFlagSet("ring", flag.ContinueOnError)
+		cfg.RegisterFlags(fs, "")
+		require.NoError(t, fs.Parse([]string{"-dynamodb.max-cas-backoff=" + cap}))
+		cfg.TableName = "test"
+		_, err := NewClient(cfg, nil, TestLogger{}, prometheus.NewRegistry())
+		require.ErrorContains(t, err, "max CAS backoff")
+	}
+}
+
+func TestWatchDelaysWithCASOverride(t *testing.T) {
+	for _, prefix := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			cfg := Config{Region: "us-west-2", TableName: "test", PullerSyncTime: time.Second, MaxCasBackoff: 5 * time.Second}
+			cc := &CodecMock{}
+			cc.On("DecodeMultiKey").Return(&DescMock{}, nil)
+			c, err := NewClient(cfg, cc, TestLogger{}, prometheus.NewRegistry())
+			require.NoError(t, err)
+			ddb := NewDynamodbClientMock()
+			c.kv = ddb
+			rows := map[string]dynamodbItem{}
+			ddb.On("Query").Return(rows, errors.New("retry")).Twice()
+			ddb.On("Query").Return(rows, nil).Once()
+			ddb.On("Query").Return(rows, nil).Once().Run(func(mock.Arguments) { cancel() })
+
+			start := time.Now()
+			if prefix {
+				c.WatchPrefix(ctx, key, func(string, any) bool { return true })
+			} else {
+				c.WatchKey(ctx, key, func(any) bool { return true })
+			}
+			// Two error backoffs and one normal poll, each on the one-second puller interval.
+			require.Equal(t, 3*time.Second, time.Since(start))
+			ddb.AssertExpectations(t)
+		})
+	}
+}
 
 func Test_CAS_ErrorNoRetry(t *testing.T) {
 	ddbMock := NewDynamodbClientMock()
