@@ -5445,7 +5445,7 @@
             },
             "tokens_generator_strategy": {
               "default": "random",
-              "description": "EXPERIMENTAL: Algorithm used to generate new ring tokens. Supported Values: random,minimize-spread",
+              "description": "EXPERIMENTAL: Algorithm used to generate new ring tokens. Supported Values: random,minimize-spread,minimize-spread-no-wait",
               "type": "string",
               "x-cli-flag": "ingester.tokens-generator-strategy"
             },

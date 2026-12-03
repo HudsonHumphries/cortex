@@ -2,6 +2,8 @@ package ring
 
 import (
 	"container/heap"
+	"hash/fnv"
+	"maps"
 	"math"
 	"math/rand"
 	"slices"
@@ -13,13 +15,25 @@ import (
 const (
 	maxTokenValue = math.MaxUint32
 
-	minimizeSpreadTokenStrategy = "minimize-spread"
-	randomTokenStrategy         = "random"
+	minimizeSpreadTokenStrategy       = "minimize-spread"
+	minimizeSpreadNoWaitTokenStrategy = "minimize-spread-no-wait"
+	randomTokenStrategy               = "random"
 )
 
 var (
-	supportedTokenStrategy = []string{strings.ToLower(randomTokenStrategy), strings.ToLower(minimizeSpreadTokenStrategy)}
+	supportedTokenStrategy = []string{strings.ToLower(randomTokenStrategy), strings.ToLower(minimizeSpreadTokenStrategy), strings.ToLower(minimizeSpreadNoWaitTokenStrategy)}
 )
+
+// newTokenGenerator returns the token generator of the strategy. An unknown strategy gives random tokens.
+func newTokenGenerator(strategy string) TokenGenerator {
+	switch strings.ToLower(strategy) {
+	case minimizeSpreadTokenStrategy:
+		return NewMinimizeSpreadTokenGenerator()
+	case minimizeSpreadNoWaitTokenStrategy:
+		return NewMinimizeSpreadNoWaitTokenGenerator()
+	}
+	return NewRandomTokenGenerator()
+}
 
 type TokenGenerator interface {
 	// GenerateTokens make numTokens unique random tokens, none of which clash
@@ -29,19 +43,28 @@ type TokenGenerator interface {
 	GenerateTokens(ring *Desc, id, zone string, numTokens int, force bool, ignoreReadOnly bool) []uint32
 }
 
-type RandomTokenGenerator struct{}
+type RandomTokenGenerator struct {
+	// seedFromID makes the tokens a function of the instance ID and the tokens in the ring.
+	seedFromID bool
+}
 
 func NewRandomTokenGenerator() TokenGenerator {
 	return &RandomTokenGenerator{}
 }
 
-func (g *RandomTokenGenerator) GenerateTokens(ring *Desc, _, _ string, numTokens int, _ bool, _ bool) []uint32 {
+func (g *RandomTokenGenerator) GenerateTokens(ring *Desc, id, _ string, numTokens int, _ bool, _ bool) []uint32 {
 	if numTokens <= 0 {
 		return []uint32{}
 	}
 
 	takenTokens := ring.GetTokens()
-	r := rand.New(rand.NewSource(time.Now().UnixNano()))
+	seed := time.Now().UnixNano()
+	if g.seedFromID {
+		h := fnv.New64a()
+		_, _ = h.Write([]byte(id))
+		seed = int64(h.Sum64())
+	}
+	r := rand.New(rand.NewSource(seed))
 
 	used := make(map[uint32]bool, len(takenTokens))
 	for _, v := range takenTokens {
@@ -67,11 +90,33 @@ func (g *RandomTokenGenerator) GenerateTokens(ring *Desc, _, _ string, numTokens
 
 type MinimizeSpreadTokenGenerator struct {
 	innerGenerator TokenGenerator
+
+	// noWait lets an instance take its tokens while earlier instances of its zone have none. The
+	// instance works out the tokens of those instances first. See NewMinimizeSpreadNoWaitTokenGenerator.
+	noWait bool
 }
 
 func NewMinimizeSpreadTokenGenerator() TokenGenerator {
 	return &MinimizeSpreadTokenGenerator{
 		innerGenerator: NewRandomTokenGenerator(),
+	}
+}
+
+// NewMinimizeSpreadNoWaitTokenGenerator returns a minimize spread generator that never asks an instance
+// to wait for another one. An instance that takes its first tokens works out the tokens of the instances
+// of its zone that registered before it and have none, in the order of their registration, and then
+// its own. Every instance works out the same tokens for the same instance, so the result is the one
+// that the instances get when they join one after the other.
+//
+// The result is only correct when all the instances that join together use this generator, and when,
+// between the reads of two of them, no instance of the zone is removed from the ring, changes its
+// tokens, or changes its registration time. An instance changes its registration time when it goes
+// from READONLY to ACTIVE. The KV store must let two instances write their own entries at the same
+// time, as DynamoDB does.
+func NewMinimizeSpreadNoWaitTokenGenerator() TokenGenerator {
+	return &MinimizeSpreadTokenGenerator{
+		innerGenerator: &RandomTokenGenerator{seedFromID: true},
+		noWait:         true,
 	}
 }
 
@@ -81,6 +126,18 @@ func NewMinimizeSpreadTokenGenerator() TokenGenerator {
 func (g *MinimizeSpreadTokenGenerator) GenerateTokens(ring *Desc, id, zone string, numTokens int, force bool, ignoreReadOnly bool) []uint32 {
 	if numTokens <= 0 {
 		return []uint32{}
+	}
+
+	// With noWait, an instance that takes its first tokens places them against the instances that
+	// registered before it only. Its tokens are then the same whenever it reads the ring, also when an
+	// instance behind it wrote first. The tokens of the later instances still count as used.
+	var me InstanceDesc
+	first := false
+	if g.noWait {
+		ring = g.ringAhead(ring, id, zone, numTokens, ignoreReadOnly)
+		var registered bool
+		me, registered = ring.Ingesters[id]
+		first = registered && len(me.Tokens) == 0
 	}
 
 	r := make([]uint32, 0, numTokens)
@@ -103,11 +160,21 @@ func (g *MinimizeSpreadTokenGenerator) GenerateTokens(ring *Desc, id, zone strin
 			continue
 		}
 
+		if first && i != id && !registeredBefore(instance, i, me, id) {
+			continue
+		}
+
 		instanceTokens = append(instanceTokens, instance.Tokens)
 
 		// Do not add the current instance on the tokensPerInstanceWithDistance map as it will be used to create the heap
 		// to calculate from what instance we should take ownership
 		if i != id {
+			// With noWait, ringAhead gave tokens to the instances that registered earlier. Do not count an
+			// instance that still has no tokens.
+			if g.noWait && len(instance.Tokens) == 0 {
+				continue
+			}
+
 			tokensPerInstanceWithDistance[i] = &totalTokenPerInstance{id: i, zone: instance.Zone}
 
 			if len(instance.Tokens) == 0 {
@@ -272,7 +339,11 @@ func (t tokenDistanceHeap) Len() int {
 }
 
 func (t tokenDistanceHeap) Less(i, j int) bool {
-	return t[i].totalDistance > t[j].totalDistance
+	if t[i].totalDistance != t[j].totalDistance {
+		return t[i].totalDistance > t[j].totalDistance
+	}
+	// The instance ID breaks a tie, so the same ring always gives the same tokens.
+	return t[i].id < t[j].id
 }
 
 func (t tokenDistanceHeap) Swap(i, j int) {
@@ -308,4 +379,49 @@ func findFirst(n int, f func(int) bool) int {
 		}
 	}
 	return n
+}
+
+// ringAhead returns a copy of the ring in which the instances of the zone that registered before id
+// and have no tokens yet have their tokens. The tokens are worked out in the order of the queue:
+// registration time, then instance ID. Every instance gets the same tokens for the same instance,
+// so no instance has to wait for another one.
+func (g *MinimizeSpreadTokenGenerator) ringAhead(ring *Desc, id, zone string, numTokens int, ignoreReadOnly bool) *Desc {
+	me := ring.Ingesters[id]
+	var tokenless []string
+	for i, instance := range ring.Ingesters {
+		if i == id || instance.Zone != zone || len(instance.Tokens) > 0 || !registeredBefore(instance, i, me, id) {
+			continue
+		}
+		if ignoreReadOnly && instance.State == READONLY {
+			continue
+		}
+		tokenless = append(tokenless, i)
+	}
+	if len(tokenless) == 0 {
+		return ring
+	}
+	sort.Slice(tokenless, func(a, b int) bool {
+		return registeredBefore(ring.Ingesters[tokenless[a]], tokenless[a], ring.Ingesters[tokenless[b]], tokenless[b])
+	})
+
+	ahead := &Desc{Ingesters: make(map[string]InstanceDesc, len(ring.Ingesters))}
+	maps.Copy(ahead.Ingesters, ring.Ingesters)
+	for _, a := range tokenless {
+		desc := ahead.Ingesters[a]
+		desc.Tokens = g.GenerateTokens(ahead, a, zone, numTokens+len(me.Tokens), true, ignoreReadOnly)
+		ahead.Ingesters[a] = desc
+	}
+	return ahead
+}
+
+// registeredBefore returns true if the instance a registered before the instance b. The instance ID
+// breaks a tie. An instance with tokens and no registration time is older than the registration time.
+func registeredBefore(a InstanceDesc, aID string, b InstanceDesc, bID string) bool {
+	if a.RegisteredTimestamp == 0 && len(a.Tokens) > 0 {
+		return true
+	}
+	if a.RegisteredTimestamp != b.RegisteredTimestamp {
+		return a.RegisteredTimestamp < b.RegisteredTimestamp
+	}
+	return aID < bID
 }

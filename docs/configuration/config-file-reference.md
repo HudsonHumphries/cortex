@@ -4124,7 +4124,7 @@ lifecycler:
   [num_tokens: <int> | default = 128]
 
   # EXPERIMENTAL: Algorithm used to generate new ring tokens. Supported Values:
-  # random,minimize-spread
+  # random,minimize-spread,minimize-spread-no-wait
   # CLI flag: -ingester.tokens-generator-strategy
   [tokens_generator_strategy: <string> | default = "random"]
 

@@ -213,11 +213,7 @@ func NewLifecycler(
 		flushTransferer = NewNoopFlushTransferer()
 	}
 
-	tg := NewRandomTokenGenerator()
-
-	if strings.EqualFold(cfg.TokensGeneratorStrategy, minimizeSpreadTokenStrategy) {
-		tg = NewMinimizeSpreadTokenGenerator()
-	}
+	tg := newTokenGenerator(cfg.TokensGeneratorStrategy)
 
 	l := &Lifecycler{
 		cfg:                  cfg,
