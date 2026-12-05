@@ -2690,6 +2690,44 @@ func TestRing_ShuffleShardWithReadOnlyIngesters(t *testing.T) {
 	}
 }
 
+// A reader computes a subring under the read lock and caches it later under the write lock.
+// If an instance turns READONLY in between, the reader must not cache what it computed.
+func TestRing_ShuffleShard_DoesNotCacheSubringComputedBeforeReadOnlyChange(t *testing.T) {
+	const (
+		userID    = "user-1"
+		shardSize = 2
+		member    = "instance-1"
+	)
+
+	ring, err := NewWithStoreClientAndStrategy(Config{ReplicationFactor: 1}, testRingName, testRingKey, &MockClient{}, NewDefaultReplicationStrategy(), prometheus.NewRegistry(), log.NewNopLogger())
+	require.NoError(t, err)
+
+	desc := &Desc{Ingesters: map[string]InstanceDesc{
+		"instance-1": {Addr: "127.0.0.1", Zone: "zone-a", State: ACTIVE, Tokens: []uint32{1 << 28, 5 << 28}},
+		"instance-2": {Addr: "127.0.0.2", Zone: "zone-a", State: ACTIVE, Tokens: []uint32{2 << 28, 6 << 28}},
+		"instance-3": {Addr: "127.0.0.3", Zone: "zone-a", State: ACTIVE, Tokens: []uint32{3 << 28, 7 << 28}},
+		"instance-4": {Addr: "127.0.0.4", Zone: "zone-a", State: ACTIVE, Tokens: []uint32{4 << 28, 8 << 28}},
+	}}
+	ring.updateRingState(desc)
+
+	// The reader computes the subring while every instance is ACTIVE.
+	computed, expiry := ring.shuffleShard(userID, shardSize, 0, time.Now(), false)
+	require.Equal(t, shardSize, computed.InstancesCount())
+	require.True(t, computed.HasInstance(member))
+
+	// A member of that subring turns READONLY, so the shard now extends to one more instance.
+	readOnly := desc.Clone().(*Desc)
+	instance := readOnly.Ingesters[member]
+	instance.State = READONLY
+	readOnly.Ingesters[member] = instance
+	ring.updateRingState(readOnly)
+
+	// The reader caches what it computed before the change.
+	ring.setCachedShuffledSubring(userID, shardSize, 0, false, computed, expiry)
+
+	assert.Equal(t, shardSize+1, ring.ShuffleShard(userID, shardSize).InstancesCount())
+}
+
 func TestRing_ShuffleShardWithLookback_CorrectnessWithFuzzy(t *testing.T) {
 	// The goal of this test is NOT to ensure that the minimum required number of instances
 	// are returned at any given time, BUT at least all required instances are returned.

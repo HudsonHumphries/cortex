@@ -394,6 +394,9 @@ func (r *Ring) updateRingState(ringDesc *Desc) {
 		if rc == EqualButReadOnly && r.shuffledSubringCache != nil {
 			// Invalidate all cached subrings.
 			r.shuffledSubringCache = make(map[subringCacheKey]*cachedSubring)
+			// Shuffle sharding treats READONLY instances differently, so a subring computed
+			// before this update is stale. Make setCachedShuffledSubring refuse to cache it.
+			r.lastTopologyChange = time.Now()
 		}
 		r.updateRingMetrics(rc)
 		r.mtx.Unlock()
