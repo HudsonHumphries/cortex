@@ -53,6 +53,7 @@ type LifecyclerConfig struct {
 	InfNames                 []string      `yaml:"interface_names"`
 	FinalSleep               time.Duration `yaml:"final_sleep"`
 	TokensFilePath           string        `yaml:"tokens_file_path"`
+	TokensFileStateOnly      bool          `yaml:"tokens_file_state_only"`
 	Zone                     string        `yaml:"availability_zone"`
 	UnregisterOnShutdown     bool          `yaml:"unregister_on_shutdown"`
 	ReadinessCheckRingHealth bool          `yaml:"readiness_check_ring_health"`
@@ -89,6 +90,7 @@ func (cfg *LifecyclerConfig) RegisterFlagsWithPrefix(prefix string, f *flag.Flag
 	f.DurationVar(&cfg.MinReadyDuration, prefix+"min-ready-duration", 15*time.Second, "Minimum duration to wait after the internal readiness checks have passed but before succeeding the readiness endpoint. This is used to slowdown deployment controllers (eg. Kubernetes) after an instance is ready and before they proceed with a rolling update, to give the rest of the cluster instances enough time to receive ring updates.")
 	f.DurationVar(&cfg.FinalSleep, prefix+"final-sleep", 30*time.Second, "Duration to sleep for before exiting, to ensure metrics are scraped.")
 	f.StringVar(&cfg.TokensFilePath, prefix+"tokens-file-path", "", "File path where tokens are stored. If empty, tokens are not stored at shutdown and restored at startup.")
+	f.BoolVar(&cfg.TokensFileStateOnly, prefix+"tokens-file-state-only", false, "If true, an instance that is not in the ring takes new tokens instead of the tokens in the tokens file, and the file restores only the previous state. An instance that is in the ring keeps its tokens from the ring.")
 
 	hostname, err := os.Hostname()
 	if err != nil {
@@ -810,7 +812,7 @@ func (i *Lifecycler) initRing(ctx context.Context) (bool, error) {
 			i.setRegisteredAt(registeredAt)
 
 			// We use the tokens from the file only if it does not exist in the ring yet.
-			if len(tokensFromFile) > 0 {
+			if len(tokensFromFile) > 0 && !i.cfg.TokensFileStateOnly {
 				level.Info(i.logger).Log("msg", "adding tokens from file", "num_tokens", len(tokensFromFile))
 				if len(tokensFromFile) >= i.cfg.NumTokens && i.autoJoinOnStartup {
 					i.setState(i.getPreviousState())

@@ -1730,3 +1730,80 @@ func waitRingInstance(t *testing.T, timeout time.Duration, l *Lifecycler, check 
 		return check(instance)
 	})
 }
+
+func TestTokenFileOnDisk_StateOnly(t *testing.T) {
+	startRing := func(t *testing.T) *Ring {
+		ringStore, closer := consul.NewInMemoryClient(GetCodec(), log.NewNopLogger(), nil)
+		t.Cleanup(func() { assert.NoError(t, closer.Close()) })
+		var ringConfig Config
+		flagext.DefaultValues(&ringConfig)
+		ringConfig.KVStore.Mock = ringStore
+		r, err := New(ringConfig, "ingester", ringKey, log.NewNopLogger(), nil)
+		require.NoError(t, err)
+		require.NoError(t, services.StartAndAwaitRunning(context.Background(), r))
+		t.Cleanup(func() { _ = services.StopAndAwaitTerminated(context.Background(), r) })
+		return r
+	}
+	instance := func(t *testing.T, r *Ring, id string) InstanceDesc {
+		d, err := r.KVClient.Get(context.Background(), ringKey)
+		require.NoError(t, err)
+		desc, ok := d.(*Desc)
+		if !ok {
+			return InstanceDesc{}
+		}
+		return desc.Ingesters[id]
+	}
+	run := func(t *testing.T, cfg LifecyclerConfig, r *Ring, want InstanceState) []uint32 {
+		l, err := NewLifecycler(cfg, &noopFlushTransferer{}, "ingester", ringKey, false, true, log.NewNopLogger(), nil)
+		require.NoError(t, err)
+		require.NoError(t, services.StartAndAwaitRunning(context.Background(), l))
+		l.Join()
+		test.Poll(t, 5*time.Second, true, func() any {
+			in := instance(t, r, cfg.ID)
+			return in.State == want && len(in.Tokens) == 512
+		})
+		tokens := slices.Clone(instance(t, r, cfg.ID).Tokens)
+		require.NoError(t, services.StopAndAwaitTerminated(context.Background(), l))
+		return tokens
+	}
+
+	t.Run("an instance with no ring row takes new tokens and keeps the saved state", func(t *testing.T) {
+		r := startRing(t)
+		cfg := testLifecyclerConfig(r.cfg, "ing1")
+		cfg.NumTokens = 512
+		cfg.TokensFilePath = t.TempDir() + "/tokens"
+		cfg.TokensFileStateOnly = true
+		cfg.UnregisterOnShutdown = true
+
+		l, err := NewLifecycler(cfg, &noopFlushTransferer{}, "ingester", ringKey, false, true, log.NewNopLogger(), nil)
+		require.NoError(t, err)
+		require.NoError(t, services.StartAndAwaitRunning(context.Background(), l))
+		l.Join()
+		test.Poll(t, 5*time.Second, true, func() any { return len(instance(t, r, "ing1").Tokens) == 512 })
+		saved := slices.Clone(instance(t, r, "ing1").Tokens)
+		require.NoError(t, l.ChangeState(context.Background(), READONLY))
+		require.NoError(t, services.StopAndAwaitTerminated(context.Background(), l))
+		test.Poll(t, 5*time.Second, true, func() any { return len(instance(t, r, "ing1").Tokens) == 0 })
+
+		file, err := LoadTokenFile(cfg.TokensFilePath)
+		require.NoError(t, err)
+		require.Len(t, file.Tokens, 512)
+
+		got := run(t, cfg, r, READONLY)
+		require.NotEqual(t, saved, got)
+	})
+
+	t.Run("an instance that is still in the ring keeps its tokens and state", func(t *testing.T) {
+		r := startRing(t)
+		cfg := testLifecyclerConfig(r.cfg, "ing1")
+		cfg.NumTokens = 512
+		cfg.TokensFilePath = t.TempDir() + "/tokens"
+		cfg.TokensFileStateOnly = true
+		cfg.UnregisterOnShutdown = false
+
+		first := run(t, cfg, r, ACTIVE)
+		require.Equal(t, LEAVING, instance(t, r, "ing1").State)
+		second := run(t, cfg, r, ACTIVE)
+		require.Equal(t, first, second)
+	})
+}
