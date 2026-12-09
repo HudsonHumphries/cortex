@@ -1767,7 +1767,7 @@ func TestTokenFileOnDisk_StateOnly(t *testing.T) {
 		return tokens
 	}
 
-	t.Run("an instance with no ring row takes new tokens and keeps the saved state", func(t *testing.T) {
+	t.Run("a READONLY instance with no ring row takes new tokens and keeps the saved state", func(t *testing.T) {
 		r := startRing(t)
 		cfg := testLifecyclerConfig(r.cfg, "ing1")
 		cfg.NumTokens = 512
@@ -1791,6 +1791,20 @@ func TestTokenFileOnDisk_StateOnly(t *testing.T) {
 
 		got := run(t, cfg, r, READONLY)
 		require.NotEqual(t, saved, got)
+	})
+
+	t.Run("an ACTIVE instance with no ring row keeps the tokens of its file", func(t *testing.T) {
+		r := startRing(t)
+		cfg := testLifecyclerConfig(r.cfg, "ing1")
+		cfg.NumTokens = 512
+		cfg.TokensFilePath = t.TempDir() + "/tokens"
+		cfg.TokensFileStateOnly = true
+		cfg.UnregisterOnShutdown = true
+
+		first := run(t, cfg, r, ACTIVE)
+		test.Poll(t, 5*time.Second, true, func() any { return len(instance(t, r, "ing1").Tokens) == 0 })
+		second := run(t, cfg, r, ACTIVE)
+		require.Equal(t, first, second)
 	})
 
 	t.Run("an instance that is still in the ring keeps its tokens and state", func(t *testing.T) {
