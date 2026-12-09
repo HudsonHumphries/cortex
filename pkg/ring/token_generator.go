@@ -8,6 +8,7 @@ import (
 	"math/rand"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -133,8 +134,10 @@ func (g *MinimizeSpreadTokenGenerator) GenerateTokens(ring *Desc, id, zone strin
 	// instance behind it wrote first. The tokens of the later instances still count as used.
 	var me InstanceDesc
 	first := false
+	var order joinOrder
 	if g.noWait {
-		ring = g.ringAhead(ring, id, zone, numTokens, ignoreReadOnly)
+		order = newJoinOrder(ring, zone)
+		ring = g.ringAhead(ring, id, zone, numTokens, ignoreReadOnly, order)
 		var registered bool
 		me, registered = ring.Ingesters[id]
 		first = registered && len(me.Tokens) == 0
@@ -160,7 +163,7 @@ func (g *MinimizeSpreadTokenGenerator) GenerateTokens(ring *Desc, id, zone strin
 			continue
 		}
 
-		if first && i != id && !registeredBefore(instance, i, me, id) {
+		if first && i != id && !order.before(instance, i, me, id) {
 			continue
 		}
 
@@ -385,11 +388,11 @@ func findFirst(n int, f func(int) bool) int {
 // and have no tokens yet have their tokens. The tokens are worked out in the order of the queue:
 // registration time, then instance ID. Every instance gets the same tokens for the same instance,
 // so no instance has to wait for another one.
-func (g *MinimizeSpreadTokenGenerator) ringAhead(ring *Desc, id, zone string, numTokens int, ignoreReadOnly bool) *Desc {
+func (g *MinimizeSpreadTokenGenerator) ringAhead(ring *Desc, id, zone string, numTokens int, ignoreReadOnly bool, order joinOrder) *Desc {
 	me := ring.Ingesters[id]
 	var tokenless []string
 	for i, instance := range ring.Ingesters {
-		if i == id || instance.Zone != zone || len(instance.Tokens) > 0 || !registeredBefore(instance, i, me, id) {
+		if i == id || instance.Zone != zone || len(instance.Tokens) > 0 || !order.before(instance, i, me, id) {
 			continue
 		}
 		if ignoreReadOnly && instance.State == READONLY {
@@ -401,7 +404,7 @@ func (g *MinimizeSpreadTokenGenerator) ringAhead(ring *Desc, id, zone string, nu
 		return ring
 	}
 	sort.Slice(tokenless, func(a, b int) bool {
-		return registeredBefore(ring.Ingesters[tokenless[a]], tokenless[a], ring.Ingesters[tokenless[b]], tokenless[b])
+		return order.before(ring.Ingesters[tokenless[a]], tokenless[a], ring.Ingesters[tokenless[b]], tokenless[b])
 	})
 
 	ahead := &Desc{Ingesters: make(map[string]InstanceDesc, len(ring.Ingesters))}
@@ -414,14 +417,104 @@ func (g *MinimizeSpreadTokenGenerator) ringAhead(ring *Desc, id, zone string, nu
 	return ahead
 }
 
-// registeredBefore returns true if the instance a registered before the instance b. The instance ID
-// breaks a tie. An instance with tokens and no registration time is older than the registration time.
-func registeredBefore(a InstanceDesc, aID string, b InstanceDesc, bID string) bool {
-	if a.RegisteredTimestamp == 0 && len(a.Tokens) > 0 {
-		return true
+// lateRegistration is how much later than a higher-numbered instance of its StatefulSet an instance must register
+// to be late. It is shorter than the join wait, so every instance that worked out its tokens without a late
+// instance's row registered at least lateRegistration seconds before it.
+const lateRegistration = int64(60)
+
+// joinOrder gives each instance of a zone one sort key. The instances take their tokens in the order of the key.
+// For a pod of a StatefulSet, the key is the earliest registration of the pod and the higher-numbered pods of the
+// same StatefulSet, so the pods of one batch go in the order of their number, and a scale-down removes the last
+// ones first. A pod is late when a higher-numbered pod registered at least lateRegistration seconds before it.
+// Those pods worked out their tokens without the late pod, so the key of a late pod is its own registration.
+// An instance without a number in its ID has its registration as its key. An instance with tokens and no
+// registration goes first. The key uses registration times only, and a row that appears later does not
+// change the key of an earlier row, so every instance that sees the same rows gets the same order.
+type joinOrder struct {
+	key map[string]orderKey
+}
+
+type orderKey struct {
+	time  int64
+	group string
+	num   int
+}
+
+func newJoinOrder(ring *Desc, zone string) joinOrder {
+	type member struct {
+		id  string
+		num int
+		reg int64
 	}
-	if a.RegisteredTimestamp != b.RegisteredTimestamp {
-		return a.RegisteredTimestamp < b.RegisteredTimestamp
+	keys := map[string]orderKey{}
+	byPrefix := map[string][]member{}
+	for id, instance := range ring.Ingesters {
+		if instance.Zone != zone {
+			continue
+		}
+		if instance.RegisteredTimestamp == 0 && len(instance.Tokens) > 0 {
+			keys[id] = orderKey{time: math.MinInt64, group: id, num: -1}
+			continue
+		}
+		if prefix, num, ok := splitOrdinal(id); ok {
+			byPrefix[prefix] = append(byPrefix[prefix], member{id, num, instance.RegisteredTimestamp})
+			continue
+		}
+		keys[id] = orderKey{time: instance.RegisteredTimestamp, group: id, num: -1}
+	}
+	for prefix, members := range byPrefix {
+		slices.SortFunc(members, func(a, b member) int { return b.num - a.num })
+		// Walk from the highest number down, keeping the earliest registration of the higher numbers.
+		earliest := int64(math.MaxInt64)
+		for i := 0; i < len(members); {
+			j := i
+			for j < len(members) && members[j].num == members[i].num {
+				j++
+			}
+			next := earliest
+			for _, m := range members[i:j] {
+				t := min(m.reg, earliest)
+				if earliest != math.MaxInt64 && m.reg-earliest >= lateRegistration {
+					t = m.reg
+				}
+				keys[m.id] = orderKey{time: t, group: prefix, num: m.num}
+				next = min(next, m.reg)
+			}
+			earliest = next
+			i = j
+		}
+	}
+	return joinOrder{key: keys}
+}
+
+// before returns true if the instance a takes its tokens before the instance b.
+func (o joinOrder) before(a InstanceDesc, aID string, b InstanceDesc, bID string) bool {
+	ka, kb := o.key[aID], o.key[bID]
+	if ka.time != kb.time {
+		return ka.time < kb.time
+	}
+	if ka.group != kb.group {
+		return ka.group < kb.group
+	}
+	if ka.num != kb.num {
+		return ka.num < kb.num
 	}
 	return aID < bID
+}
+
+// splitOrdinal splits an instance ID such as "ingester-zone-a-12" into the prefix "ingester-zone-a-"
+// and the number 12. It returns false when the ID does not end in a number.
+func splitOrdinal(id string) (string, int, bool) {
+	i := len(id)
+	for i > 0 && id[i-1] >= '0' && id[i-1] <= '9' {
+		i--
+	}
+	if i == len(id) || len(id)-i > 9 {
+		return "", 0, false
+	}
+	n, err := strconv.Atoi(id[i:])
+	if err != nil {
+		return "", 0, false
+	}
+	return id[:i], n, true
 }
