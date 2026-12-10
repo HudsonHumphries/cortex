@@ -91,7 +91,7 @@ type BasicLifecycler struct {
 
 // NewBasicLifecycler makes a new BasicLifecycler.
 func NewBasicLifecycler(cfg BasicLifecyclerConfig, ringName, ringKey string, store kv.Client, delegate BasicLifecyclerDelegate, logger log.Logger, reg prometheus.Registerer) (*BasicLifecycler, error) {
-	tg := newTokenGenerator(cfg.TokensGeneratorStrategy)
+	tg := newTokenGenerator(cfg.TokensGeneratorStrategy, false)
 
 	l := &BasicLifecycler{
 		cfg:            cfg,

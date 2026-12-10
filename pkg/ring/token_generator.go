@@ -26,12 +26,13 @@ var (
 )
 
 // newTokenGenerator returns the token generator of the strategy. An unknown strategy gives random tokens.
-func newTokenGenerator(strategy string) TokenGenerator {
+// orderByInstanceID only applies to the minimize-spread-no-wait strategy.
+func newTokenGenerator(strategy string, orderByInstanceID bool) TokenGenerator {
 	switch strings.ToLower(strategy) {
 	case minimizeSpreadTokenStrategy:
 		return NewMinimizeSpreadTokenGenerator()
 	case minimizeSpreadNoWaitTokenStrategy:
-		return NewMinimizeSpreadNoWaitTokenGenerator()
+		return NewMinimizeSpreadNoWaitTokenGenerator(orderByInstanceID)
 	}
 	return NewRandomTokenGenerator()
 }
@@ -95,6 +96,10 @@ type MinimizeSpreadTokenGenerator struct {
 	// noWait lets an instance take its tokens while earlier instances of its zone have none. The
 	// instance works out the tokens of those instances first. See NewMinimizeSpreadNoWaitTokenGenerator.
 	noWait bool
+
+	// orderByInstanceID makes the instances of a zone take their tokens in the order of the ordinal at
+	// the end of their instance ID instead of the order of their registration. See joinOrder.
+	orderByInstanceID bool
 }
 
 func NewMinimizeSpreadTokenGenerator() TokenGenerator {
@@ -114,10 +119,15 @@ func NewMinimizeSpreadTokenGenerator() TokenGenerator {
 // tokens, or changes its registration time. An instance changes its registration time when it goes
 // from READONLY to ACTIVE. The KV store must let two instances write their own entries at the same
 // time, as DynamoDB does.
-func NewMinimizeSpreadNoWaitTokenGenerator() TokenGenerator {
+//
+// With orderByInstanceID, the instances work out the tokens in the order of the ordinal at the end of
+// their instance ID instead, so that a scale-down that removes the highest ordinals removes the
+// instances that took their tokens last. All the instances that join together must use the same order.
+func NewMinimizeSpreadNoWaitTokenGenerator(orderByInstanceID bool) TokenGenerator {
 	return &MinimizeSpreadTokenGenerator{
-		innerGenerator: &RandomTokenGenerator{seedFromID: true},
-		noWait:         true,
+		innerGenerator:    &RandomTokenGenerator{seedFromID: true},
+		noWait:            true,
+		orderByInstanceID: orderByInstanceID,
 	}
 }
 
@@ -136,7 +146,7 @@ func (g *MinimizeSpreadTokenGenerator) GenerateTokens(ring *Desc, id, zone strin
 	first := false
 	var order joinOrder
 	if g.noWait {
-		order = newJoinOrder(ring, zone)
+		order = newJoinOrder(ring, zone, g.orderByInstanceID)
 		ring = g.ringAhead(ring, id, zone, numTokens, ignoreReadOnly, order)
 		var registered bool
 		me, registered = ring.Ingesters[id]
@@ -385,9 +395,8 @@ func findFirst(n int, f func(int) bool) int {
 }
 
 // ringAhead returns a copy of the ring in which the instances of the zone that registered before id
-// and have no tokens yet have their tokens. The tokens are worked out in the order of the queue:
-// registration time, then instance ID. Every instance gets the same tokens for the same instance,
-// so no instance has to wait for another one.
+// and have no tokens yet have their tokens. The tokens are worked out in the order of joinOrder.
+// Every instance gets the same tokens for the same instance, so no instance has to wait for another one.
 func (g *MinimizeSpreadTokenGenerator) ringAhead(ring *Desc, id, zone string, numTokens int, ignoreReadOnly bool, order joinOrder) *Desc {
 	me := ring.Ingesters[id]
 	var tokenless []string
@@ -423,13 +432,16 @@ func (g *MinimizeSpreadTokenGenerator) ringAhead(ring *Desc, id, zone string, nu
 const lateRegistration = int64(60)
 
 // joinOrder gives each instance of a zone one sort key. The instances take their tokens in the order of the key.
-// For a pod of a StatefulSet, the key is the earliest registration of the pod and the higher-numbered pods of the
-// same StatefulSet, so the pods of one batch go in the order of their number, and a scale-down removes the last
-// ones first. A pod is late when a higher-numbered pod registered at least lateRegistration seconds before it.
-// Those pods worked out their tokens without the late pod, so the key of a late pod is its own registration.
-// An instance without a number in its ID has its registration as its key. An instance with tokens and no
-// registration goes first. The key uses registration times only, and a row that appears later does not
-// change the key of an earlier row, so every instance that sees the same rows gets the same order.
+// The key is the registration of the instance, and the instance ID breaks a tie. An instance with tokens and no
+// registration goes first.
+//
+// With byInstanceID, the key of a pod of a StatefulSet is the earliest registration of the pod and the
+// higher-numbered pods of the same StatefulSet, so the pods of one batch go in the order of their ordinal, and a
+// scale-down removes the last ones first. A pod is late when a higher-numbered pod registered at least
+// lateRegistration seconds before it. Those pods worked out their tokens without the late pod, so the key of a
+// late pod is its own registration. An instance whose ID does not end in an ordinal keeps its registration as its
+// key. The key uses registration times only, and a row that appears later does not change the key of an earlier
+// row, so every instance that sees the same rows gets the same order.
 type joinOrder struct {
 	key map[string]orderKey
 }
@@ -440,7 +452,7 @@ type orderKey struct {
 	num   int
 }
 
-func newJoinOrder(ring *Desc, zone string) joinOrder {
+func newJoinOrder(ring *Desc, zone string, byInstanceID bool) joinOrder {
 	type member struct {
 		id  string
 		num int
@@ -456,9 +468,11 @@ func newJoinOrder(ring *Desc, zone string) joinOrder {
 			keys[id] = orderKey{time: math.MinInt64, group: id, num: -1}
 			continue
 		}
-		if prefix, num, ok := splitOrdinal(id); ok {
-			byPrefix[prefix] = append(byPrefix[prefix], member{id, num, instance.RegisteredTimestamp})
-			continue
+		if byInstanceID {
+			if prefix, num, ok := instanceOrdinal(id); ok {
+				byPrefix[prefix] = append(byPrefix[prefix], member{id, num, instance.RegisteredTimestamp})
+				continue
+			}
 		}
 		keys[id] = orderKey{time: instance.RegisteredTimestamp, group: id, num: -1}
 	}
@@ -502,19 +516,26 @@ func (o joinOrder) before(a InstanceDesc, aID string, b InstanceDesc, bID string
 	return aID < bID
 }
 
-// splitOrdinal splits an instance ID such as "ingester-zone-a-12" into the prefix "ingester-zone-a-"
-// and the number 12. It returns false when the ID does not end in a number.
-func splitOrdinal(id string) (string, int, bool) {
-	i := len(id)
-	for i > 0 && id[i-1] >= '0' && id[i-1] <= '9' {
-		i--
-	}
-	if i == len(id) || len(id)-i > 9 {
+// instanceOrdinal splits an instance ID such as "ingester-zone-a-12" into the prefix "ingester-zone-a-" and the
+// ordinal 12. The ordinal is the text after the last "-", written without a sign or padding. It returns false
+// for any other ID.
+func instanceOrdinal(id string) (string, int, bool) {
+	i := strings.LastIndexByte(id, '-')
+	if i < 0 {
 		return "", 0, false
 	}
-	n, err := strconv.Atoi(id[i:])
+	text := id[i+1:]
+	if text == "" || len(text) > 9 || (len(text) > 1 && text[0] == '0') {
+		return "", 0, false
+	}
+	for _, c := range []byte(text) {
+		if c < '0' || c > '9' {
+			return "", 0, false
+		}
+	}
+	n, err := strconv.Atoi(text)
 	if err != nil {
 		return "", 0, false
 	}
-	return id[:i], n, true
+	return id[:i+1], n, true
 }

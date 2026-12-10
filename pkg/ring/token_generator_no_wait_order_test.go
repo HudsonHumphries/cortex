@@ -14,11 +14,11 @@ import (
 
 // orderTestRing returns a ring with old instances per zone that joined one at a time, and a batch of
 // new tokenless instances per zone whose registration times are in a random order, so registration
-// order differs from the number in the ID. suffix is added to the IDs of the new instances: with a
-// suffix that is not a number, the generator cannot read their numbers and uses registration order.
-func orderTestRing(zones []string, old, batch, numTokens int, suffix string, seed int64) (*Desc, []string) {
+// order differs from the order of the ordinals in the IDs.
+func orderTestRing(zones []string, old, batch, numTokens int, seed int64) (*Desc, []string) {
 	d := NewDesc()
-	g := NewMinimizeSpreadNoWaitTokenGenerator()
+	// The old instances join one at a time, so the order makes no difference to them.
+	g := NewMinimizeSpreadNoWaitTokenGenerator(false)
 	registered := time.Unix(1_700_000_000, 0)
 	for i := range old {
 		for _, zone := range zones {
@@ -33,7 +33,7 @@ func orderTestRing(zones []string, old, batch, numTokens int, suffix string, see
 	for _, zone := range zones {
 		perm := rnd.Perm(batch)
 		for i := range batch {
-			id := fmt.Sprintf("ingester-%s-%d%s", zone, old+i, suffix)
+			id := fmt.Sprintf("ingester-%s-%d", zone, old+i)
 			d.AddIngester(id, id, zone, []uint32{}, PENDING, registered.Add(time.Duration(1+perm[i])*time.Second))
 			ids = append(ids, id)
 		}
@@ -42,8 +42,8 @@ func orderTestRing(zones []string, old, batch, numTokens int, suffix string, see
 }
 
 // joinAll lets the instances take their tokens in the given order and fails on a token with two owners.
-func joinAll(t *testing.T, d *Desc, ids []string, order []int, numTokens int) {
-	g := NewMinimizeSpreadNoWaitTokenGenerator()
+func joinAll(t *testing.T, d *Desc, ids []string, order []int, numTokens int, byInstanceID bool) {
+	g := NewMinimizeSpreadNoWaitTokenGenerator(byInstanceID)
 	for _, n := range order {
 		id := ids[n]
 		instance := d.Ingesters[id]
@@ -95,45 +95,47 @@ func minMax(s map[string]float64) (float64, float64) {
 }
 
 // removeHighest removes the k highest-numbered new instances of each zone, as a StatefulSet scale-down does.
-func removeHighest(d *Desc, zones []string, old, batch, k int, suffix string) {
+func removeHighest(d *Desc, zones []string, old, batch, k int) {
 	for _, zone := range zones {
 		for i := batch - k; i < batch; i++ {
-			delete(d.Ingesters, fmt.Sprintf("ingester-%s-%d%s", zone, old+i, suffix))
+			delete(d.Ingesters, fmt.Sprintf("ingester-%s-%d", zone, old+i))
 		}
 	}
 }
 
-func TestMinimizeSpreadNoWaitTokenGenerator_PodNumberOrderKeepsBalanceAfterScaleDown(t *testing.T) {
+// With the order of the instance IDs, a scale-down that removes the highest ordinals keeps the ring even. With
+// the order of registration, which is the default, the same scale-down leaves the ring less even.
+func TestMinimizeSpreadNoWaitTokenGenerator_OrderByInstanceIDKeepsBalanceAfterScaleDown(t *testing.T) {
 	zones := []string{"zone-a", "zone-b", "zone-c"}
 	const numTokens, old, batch, removed = 512, 20, 12, 6
 	for seed := range int64(3) {
-		var hiByOrder, hiByRegistration float64
-		for _, suffix := range []string{"", "-p"} {
-			d, ids := orderTestRing(zones, old, batch, numTokens, suffix, seed)
-			joinAll(t, d, ids, rand.New(rand.NewSource(seed+100)).Perm(len(ids)), numTokens)
+		var hiByInstanceID, hiByRegistration float64
+		for _, byInstanceID := range []bool{true, false} {
+			d, ids := orderTestRing(zones, old, batch, numTokens, seed)
+			joinAll(t, d, ids, rand.New(rand.NewSource(seed+100)).Perm(len(ids)), numTokens, byInstanceID)
 			lo, hi := minMax(shares(d))
-			removeHighest(d, zones, old, batch, removed, suffix)
+			removeHighest(d, zones, old, batch, removed)
 			loAfter, hiAfter := minMax(shares(d))
-			t.Logf("seed %d suffix %q: after the join %.4f to %.4f, after the scale-down %.4f to %.4f", seed, suffix, lo, hi, loAfter, hiAfter)
-			if suffix == "" {
-				hiByOrder = hiAfter
+			t.Logf("seed %d by instance ID %t: after the join %.4f to %.4f, after the scale-down %.4f to %.4f", seed, byInstanceID, lo, hi, loAfter, hiAfter)
+			if byInstanceID {
+				hiByInstanceID = hiAfter
 			} else {
 				hiByRegistration = hiAfter
 			}
 		}
-		require.Less(t, hiByOrder, 1.02, "seed %d", seed)
-		require.Less(t, hiByOrder, hiByRegistration, "seed %d", seed)
+		require.Less(t, hiByInstanceID, 1.02, "seed %d", seed)
+		require.Less(t, hiByInstanceID, hiByRegistration, "seed %d", seed)
 	}
 }
 
-func TestMinimizeSpreadNoWaitTokenGenerator_PodNumberOrderSameTokensInAnyOrder(t *testing.T) {
+func TestMinimizeSpreadNoWaitTokenGenerator_OrderByInstanceIDSameTokensInAnyOrder(t *testing.T) {
 	zones := []string{"zone-a", "zone-b", "zone-c"}
 	const numTokens, old, batch = 512, 10, 8
-	start, ids := orderTestRing(zones, old, batch, numTokens, "", 7)
+	start, ids := orderTestRing(zones, old, batch, numTokens, 7)
 	var expected map[string][]uint32
 	for seed := range int64(5) {
 		d := copyRing(start)
-		joinAll(t, d, ids, rand.New(rand.NewSource(seed)).Perm(len(ids)), numTokens)
+		joinAll(t, d, ids, rand.New(rand.NewSource(seed)).Perm(len(ids)), numTokens, true)
 		got := map[string][]uint32{}
 		for _, id := range ids {
 			got[id] = d.Ingesters[id].Tokens
@@ -147,14 +149,14 @@ func TestMinimizeSpreadNoWaitTokenGenerator_PodNumberOrderSameTokensInAnyOrder(t
 }
 
 // A promotion from READONLY to ACTIVE changes an older instance's registration time while the batch
-// joins. A promotion less than lateRegistration seconds after the batch's first registration keeps the older
+// joins. With the order of the instance IDs, a promotion less than lateRegistration seconds after the batch's first registration keeps the older
 // instance in front of the batch, so the batch gets the same tokens as without the promotion. A later promotion
 // makes the older instance late. A deployment that promotes instances only while every pod is ready avoids it.
 func TestMinimizeSpreadNoWaitTokenGenerator_JoinOrderPromotionDuringJoin(t *testing.T) {
 	zones := []string{"zone-a", "zone-b", "zone-c"}
 	const numTokens, old, batch = 512, 10, 8
 	for _, after := range []int64{30, 600} {
-		start, ids := orderTestRing(zones, old, batch, numTokens, "", 3)
+		start, ids := orderTestRing(zones, old, batch, numTokens, 3)
 		order := rand.New(rand.NewSource(3)).Perm(len(ids))
 		first := int64(math.MaxInt64)
 		for _, id := range ids {
@@ -162,17 +164,17 @@ func TestMinimizeSpreadNoWaitTokenGenerator_JoinOrderPromotionDuringJoin(t *test
 		}
 
 		plain := copyRing(start)
-		joinAll(t, plain, ids, order, numTokens)
+		joinAll(t, plain, ids, order, numTokens, true)
 
 		promoted := copyRing(start)
-		joinAll(t, promoted, ids, order[:len(order)/2], numTokens)
+		joinAll(t, promoted, ids, order[:len(order)/2], numTokens, true)
 		for _, zone := range zones {
 			id := fmt.Sprintf("ingester-%s-%d", zone, old-1)
 			instance := promoted.Ingesters[id]
 			instance.RegisteredTimestamp = first + after
 			promoted.Ingesters[id] = instance
 		}
-		joinAll(t, promoted, ids, order[len(order)/2:], numTokens)
+		joinAll(t, promoted, ids, order[len(order)/2:], numTokens, true)
 
 		same := 0
 		for _, id := range ids {
@@ -189,16 +191,16 @@ func TestMinimizeSpreadNoWaitTokenGenerator_JoinOrderPromotionDuringJoin(t *test
 }
 
 // A lower-numbered instance that registers after higher-numbered instances of its batch took their tokens is
-// late. It goes after them and gets an equal share.
+// late. It goes after them and gets an equal share, in either order.
 func TestMinimizeSpreadNoWaitTokenGenerator_JoinOrderLateInstance(t *testing.T) {
 	zones := []string{"zone-a", "zone-b", "zone-c"}
 	const numTokens, old, batch = 512, 20, 12
-	for _, suffix := range []string{"", "-p"} {
-		d, ids := orderTestRing(zones, old, batch, numTokens, suffix, 5)
+	for _, byInstanceID := range []bool{true, false} {
+		d, ids := orderTestRing(zones, old, batch, numTokens, 5)
 		var late []string
 		var early []int
 		for n, id := range ids {
-			if id == fmt.Sprintf("ingester-%s-%d%s", d.Ingesters[id].Zone, old, suffix) {
+			if id == fmt.Sprintf("ingester-%s-%d", d.Ingesters[id].Zone, old) {
 				late = append(late, id)
 				continue
 			}
@@ -209,7 +211,7 @@ func TestMinimizeSpreadNoWaitTokenGenerator_JoinOrderLateInstance(t *testing.T) 
 			lateDesc[id] = d.Ingesters[id]
 			delete(d.Ingesters, id)
 		}
-		joinAll(t, d, ids, early, numTokens)
+		joinAll(t, d, ids, early, numTokens, byInstanceID)
 		for _, id := range late {
 			instance := lateDesc[id]
 			instance.RegisteredTimestamp = time.Unix(1_800_000_000, 0).Unix()
@@ -221,9 +223,9 @@ func TestMinimizeSpreadNoWaitTokenGenerator_JoinOrderLateInstance(t *testing.T) 
 				lateIdx = append(lateIdx, n)
 			}
 		}
-		joinAll(t, d, ids, lateIdx, numTokens)
+		joinAll(t, d, ids, lateIdx, numTokens, byInstanceID)
 		lo, hi := minMax(shares(d))
-		t.Logf("suffix %q: shares %.4f to %.4f", suffix, lo, hi)
+		t.Logf("by instance ID %t: shares %.4f to %.4f", byInstanceID, lo, hi)
 		require.Greater(t, lo, 0.98)
 		require.Less(t, hi, 1.02)
 	}
@@ -236,11 +238,11 @@ type timedPod struct {
 	compute float64
 }
 
-// timedJoin adds one batch per zone. Each pod registers at its registration time and reads the ring and takes
+// timedJoin adds one batch per zone, with the order of the instance IDs. Each pod registers at its registration time and reads the ring and takes
 // its tokens 75 to 85 seconds later, when the rows that registered lag seconds earlier are visible and the
 // tokens of the pods that took them before. Up to maxHeld pods per zone register 40 to 300 seconds late.
 func timedJoin(t *testing.T, zones []string, old, batch int, seed, jitterSeed int64, lag float64, maxHeld int) *Desc {
-	start, _ := orderTestRing(zones, old, 0, 512, "", 1)
+	start, _ := orderTestRing(zones, old, 0, 512, 1)
 	base := time.Unix(1_700_000_000, 0).Unix() + int64(len(zones)*old) + 100
 	rnd := rand.New(rand.NewSource(seed))
 	jitter := rand.New(rand.NewSource(jitterSeed))
@@ -269,7 +271,7 @@ func timedJoin(t *testing.T, zones []string, old, batch int, seed, jitterSeed in
 	sorted := slices.Clone(pods)
 	slices.SortFunc(sorted, func(a, b timedPod) int { return cmp.Compare(a.compute, b.compute) })
 	tokens := map[string][]uint32{}
-	g := NewMinimizeSpreadNoWaitTokenGenerator()
+	g := NewMinimizeSpreadNoWaitTokenGenerator(true)
 	for _, p := range sorted {
 		view := copyRing(start)
 		for _, q := range pods {
@@ -312,10 +314,67 @@ func TestMinimizeSpreadNoWaitTokenGenerator_JoinOrderWithHeldBackPods(t *testing
 	}
 	for seed := range int64(2) {
 		d := timedJoin(t, zones, old, batch, seed, seed+1000, 1, 0)
-		removeHighest(d, zones, old, batch, batch/2, "")
+		removeHighest(d, zones, old, batch, batch/2)
 		lo, hi := minMax(shares(d))
 		t.Logf("none held back, seed %d: after the scale-down %.4f to %.4f", seed, lo, hi)
 		require.Greater(t, lo, 0.98, "seed %d", seed)
 		require.Less(t, hi, 1.02, "seed %d", seed)
+	}
+}
+
+// By default the instances take their tokens in the order of their registration. With the order of the instance
+// IDs, the instances whose IDs end in an ordinal go in the order of the ordinal, and the other instances keep
+// the order of their registration.
+func TestJoinOrder(t *testing.T) {
+	d := NewDesc()
+	registered := time.Unix(1_700_000_000, 0)
+	for n, id := range []string{"ingester-zone-a-x", "ingester-zone-a-7", "ingester-zone-a-06", "ingester-zone-a-5"} {
+		d.AddIngester(id, id, "zone-a", []uint32{}, PENDING, registered.Add(time.Duration(n)*time.Second))
+	}
+	sorted := func(byInstanceID bool) []string {
+		order := newJoinOrder(d, "zone-a", byInstanceID)
+		ids := make([]string, 0, len(d.Ingesters))
+		for id := range d.Ingesters {
+			ids = append(ids, id)
+		}
+		slices.SortFunc(ids, func(a, b string) int {
+			if order.before(d.Ingesters[a], a, d.Ingesters[b], b) {
+				return -1
+			}
+			return 1
+		})
+		return ids
+	}
+	require.Equal(t, []string{"ingester-zone-a-x", "ingester-zone-a-7", "ingester-zone-a-06", "ingester-zone-a-5"}, sorted(false))
+	require.Equal(t, []string{"ingester-zone-a-x", "ingester-zone-a-5", "ingester-zone-a-7", "ingester-zone-a-06"}, sorted(true))
+}
+
+func TestInstanceOrdinal(t *testing.T) {
+	for id, expected := range map[string]int{
+		"ingester-zone-a-12": 12,
+		"ingester-0":         0,
+		"a-b-999999999":      999999999,
+	} {
+		prefix, n, ok := instanceOrdinal(id)
+		require.True(t, ok, id)
+		require.Equal(t, expected, n, id)
+		require.Equal(t, id, fmt.Sprintf("%s%d", prefix, n))
+	}
+	for _, id := range []string{
+		"",
+		"12",
+		"ingester12",
+		"ingester-",
+		"ingester-zone-a",
+		"ingester-012",
+		"ingester-00",
+		"ingester-+1",
+		"ingester-1a",
+		"ingester-1.0",
+		"ingester-12-p",
+		"ingester-1234567890",
+	} {
+		_, _, ok := instanceOrdinal(id)
+		require.False(t, ok, id)
 	}
 }

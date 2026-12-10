@@ -4138,6 +4138,17 @@ lifecycler:
   # CLI flag: -ingester.tokens-generator-strategy
   [tokens_generator_strategy: <string> | default = "random"]
 
+  # EXPERIMENTAL: With the minimize-spread-no-wait strategy, the instances of a
+  # zone take their tokens in the order of the ordinal at the end of their
+  # instance ID instead of the order of their registration, so ingester-zone-a-5
+  # goes before ingester-zone-a-6. A scale-down that removes the highest
+  # ordinals then removes the instances that took their tokens last, and the
+  # instances that stay keep an even ring. The instance ID must end in a '-'
+  # followed by an ordinal, written without a sign or padding. All the instances
+  # that join together must have the same value.
+  # CLI flag: -ingester.tokens-generator-order-by-instance-id
+  [tokens_generator_order_by_instance_id: <boolean> | default = false]
+
   # Period at which to heartbeat to consul. 0 = disabled.
   # CLI flag: -ingester.heartbeat-period
   [heartbeat_period: <duration> | default = 5s]

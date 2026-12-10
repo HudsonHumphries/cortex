@@ -10,19 +10,44 @@ import (
 )
 
 func TestNewTokenGenerator(t *testing.T) {
-	require.IsType(t, &RandomTokenGenerator{}, newTokenGenerator(""))
-	require.IsType(t, &RandomTokenGenerator{}, newTokenGenerator("random"))
+	require.IsType(t, &RandomTokenGenerator{}, newTokenGenerator("", false))
+	require.IsType(t, &RandomTokenGenerator{}, newTokenGenerator("random", false))
 
-	stock, ok := newTokenGenerator("Minimize-Spread").(*MinimizeSpreadTokenGenerator)
+	stock, ok := newTokenGenerator("Minimize-Spread", false).(*MinimizeSpreadTokenGenerator)
 	require.True(t, ok)
 	require.False(t, stock.noWait)
 
-	noWait, ok := newTokenGenerator("minimize-spread-no-wait").(*MinimizeSpreadTokenGenerator)
+	noWait, ok := newTokenGenerator("minimize-spread-no-wait", false).(*MinimizeSpreadTokenGenerator)
 	require.True(t, ok)
 	require.True(t, noWait.noWait)
+	require.False(t, noWait.orderByInstanceID)
+
+	byInstanceID, ok := newTokenGenerator("minimize-spread-no-wait", true).(*MinimizeSpreadTokenGenerator)
+	require.True(t, ok)
+	require.True(t, byInstanceID.noWait)
+	require.True(t, byInstanceID.orderByInstanceID)
 
 	cfg := LifecyclerConfig{NumTokens: 1, TokensGeneratorStrategy: "minimize-spread-no-wait"}
 	require.NoError(t, cfg.Validate())
+}
+
+func TestLifecyclerConfig_ValidateTokensGeneratorOrderByInstanceID(t *testing.T) {
+	cfg := LifecyclerConfig{NumTokens: 1, TokensGeneratorStrategy: "Minimize-Spread-No-Wait", TokensGeneratorOrderByInstanceID: true, ID: "ingester-zone-a-12"}
+	require.NoError(t, cfg.Validate())
+
+	// Without the option, the instance ID needs no ordinal.
+	cfg = LifecyclerConfig{NumTokens: 1, TokensGeneratorStrategy: "minimize-spread-no-wait", ID: "ingester"}
+	require.NoError(t, cfg.Validate())
+
+	for _, strategy := range []string{"", "random", "minimize-spread"} {
+		cfg = LifecyclerConfig{NumTokens: 1, TokensGeneratorStrategy: strategy, TokensGeneratorOrderByInstanceID: true, ID: "ingester-zone-a-12"}
+		require.ErrorIs(t, cfg.Validate(), errOrderByInstanceIDNeedsNoWait, strategy)
+	}
+
+	for _, id := range []string{"ingester", "ingester-zone-a", "ingester-zone-a-012", "ingester12"} {
+		cfg = LifecyclerConfig{NumTokens: 1, TokensGeneratorStrategy: "minimize-spread-no-wait", TokensGeneratorOrderByInstanceID: true, ID: id}
+		require.ErrorContains(t, cfg.Validate(), "does not end in", id)
+	}
 }
 
 // noWaitTestRing returns a ring with perZone instances in each zone, joined one at a time, and the
@@ -30,7 +55,7 @@ func TestNewTokenGenerator(t *testing.T) {
 // The ring is the same in every run, because the no-wait generator seeds its random tokens from the ID.
 func noWaitTestRing(zones []string, perZone, batchPerZone, numTokens int) (*Desc, []string) {
 	d := NewDesc()
-	g := NewMinimizeSpreadNoWaitTokenGenerator()
+	g := NewMinimizeSpreadNoWaitTokenGenerator(false)
 	registered := time.Unix(1_700_000_000, 0)
 	for i := range perZone {
 		for _, zone := range zones {
@@ -71,14 +96,14 @@ func TestMinimizeSpreadNoWaitTokenGenerator_DoesNotWait(t *testing.T) {
 
 	// The default strategy asks the last instance of the queue to wait.
 	require.Empty(t, NewMinimizeSpreadTokenGenerator().GenerateTokens(d, last, zone, numTokens, false, false))
-	require.Len(t, NewMinimizeSpreadNoWaitTokenGenerator().GenerateTokens(d, last, zone, numTokens, false, false), numTokens)
+	require.Len(t, NewMinimizeSpreadNoWaitTokenGenerator(false).GenerateTokens(d, last, zone, numTokens, false, false), numTokens)
 }
 
 func TestMinimizeSpreadNoWaitTokenGenerator_SameTokensInAnyOrder(t *testing.T) {
 	zones := []string{"zone-a", "zone-b", "zone-c"}
 	const numTokens = 512
 	start, batch := noWaitTestRing(zones, 10, 6, numTokens)
-	g := NewMinimizeSpreadNoWaitTokenGenerator()
+	g := NewMinimizeSpreadNoWaitTokenGenerator(false)
 
 	join := func(order []int) map[string][]uint32 {
 		d := copyRing(start)
