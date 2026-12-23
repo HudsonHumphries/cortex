@@ -7970,6 +7970,75 @@ func TestIngester_inflightPushRequests(t *testing.T) {
 	require.NoError(t, g.Wait())
 }
 
+func TestIngester_PushWaitsToCreateSeries(t *testing.T) {
+	cfg := defaultIngesterTestConfig(t)
+	cfg.LifecyclerConfig.JoinAfter = 0
+	i, err := prepareIngesterWithBlocksStorage(t, cfg, prometheus.NewRegistry())
+	require.NoError(t, err)
+	require.NoError(t, services.StartAndAwaitRunning(context.Background(), i))
+	defer services.StopAndAwaitTerminated(context.Background(), i) //nolint:errcheck
+	test.Poll(t, time.Second, ring.ACTIVE, func() any { return i.lifecycler.GetState() })
+
+	now := time.Now().UnixMilli()
+	push := func(ctx context.Context, timestampMs int64, series ...string) error {
+		lbls, samples := make([]labels.Labels, len(series)), make([]cortexpb.Sample, len(series))
+		for n, s := range series {
+			lbls[n] = labels.FromStrings(labels.MetricName, "test", "series", s)
+			samples[n] = cortexpb.Sample{TimestampMs: timestampMs, Value: 1}
+		}
+		_, err := i.Push(ctx, cortexpb.ToWriteRequest(lbls, samples, nil, nil, cortexpb.API))
+		return err
+	}
+	ctx := user.InjectOrgID(context.Background(), "test")
+	require.NoError(t, push(ctx, now, "a"))
+	db, err := i.getTSDB("test")
+	require.NoError(t, err)
+
+	// A push has a place while it creates a series.
+	placesTaken := 0
+	limits := db.instanceLimitsFn
+	db.instanceLimitsFn = func() *InstanceLimits { // Called for each new series.
+		placesTaken = len(db.seriesCreators)
+		return limits()
+	}
+	require.NoError(t, push(ctx, now, "b"))
+	require.Equal(t, 1, placesTaken)
+	db.instanceLimitsFn = limits
+	require.Empty(t, db.seriesCreators)
+
+	// Other pushes have all the places.
+	for range cap(db.seriesCreators) {
+		db.seriesCreators <- struct{}{}
+	}
+
+	// A push without a new series needs no place, and another tenant has its own.
+	require.NoError(t, push(ctx, now+1, "a"))
+	require.NoError(t, push(user.InjectOrgID(context.Background(), "other"), now, "a"))
+
+	// A push that waits until its context is over creates no series.
+	short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	require.ErrorIs(t, push(short, now+2, "a", "c", "d"), context.DeadlineExceeded)
+	require.Equal(t, uint64(2), db.Head().NumSeries())
+	require.Zero(t, i.inflightPushRequests.Load())
+
+	// One place is enough for a push with more than one new series, and the push gives it back.
+	<-db.seriesCreators
+	require.NoError(t, push(ctx, now+2, "a", "c", "d"))
+	require.Equal(t, uint64(4), db.Head().NumSeries())
+	require.Len(t, db.seriesCreators, cap(db.seriesCreators)-1)
+
+	// The head is compacted while a push waits. Its sample is too old now, and the push must not report it as stored.
+	db.seriesCreators <- struct{}{}
+	result := make(chan error)
+	go func() { result <- push(ctx, now+3, "e") }()
+	test.Poll(t, time.Second, int64(1), func() any { return i.inflightPushRequests.Load() })
+	time.Sleep(50 * time.Millisecond)
+	require.NoError(t, db.Head().Truncate(now+4))
+	<-db.seriesCreators
+	require.ErrorContains(t, <-result, "out of bounds")
+}
+
 func TestIngester_MaxExemplarsFallBack(t *testing.T) {
 	// Create ingester.
 	cfg := defaultIngesterTestConfig(t)

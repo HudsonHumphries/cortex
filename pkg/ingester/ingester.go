@@ -405,6 +405,9 @@ type userTSDB struct {
 	labelSetCounter     *labelSetCounter
 	limiter             *Limiter
 
+	// Pushes that create series take a place here, so that only a few of them do it at the same time.
+	seriesCreators chan struct{}
+
 	instanceSeriesCount *atomic.Int64 // Shared across all userTSDB instances created by ingester.
 	instanceLimitsFn    func() *InstanceLimits
 
@@ -1423,6 +1426,20 @@ func (i *Ingester) isLabelSetOutOfOrder(lbls labels.Labels) bool {
 	return errors.Is(err, errLabelsOutOfOrder)
 }
 
+// createsSeries reports whether appending any of the timeseries would create a series. Exemplars alone never do.
+func createsSeries(app extendedAppender, timeseries []cortexpb.PreallocTimeseries) bool {
+	for _, ts := range timeseries {
+		if len(ts.Samples) == 0 && len(ts.Histograms) == 0 {
+			continue
+		}
+		lbls := cortexpb.FromLabelAdaptersToLabels(ts.Labels)
+		if ref, _ := app.GetRef(lbls, lbls.Hash()); ref == 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // Push adds metrics to a block
 func (i *Ingester) Push(ctx context.Context, req *cortexpb.WriteRequest) (*cortexpb.WriteResponse, error) {
 	if err := i.checkRunning(); err != nil {
@@ -1625,6 +1642,28 @@ func (i *Ingester) Push(ctx context.Context, req *cortexpb.WriteRequest) (*corte
 
 	// Walk the samples, appending them to the users database
 	app := db.Appender(ctx).(extendedAppender)
+
+	// Every new series takes the lock of the head's postings. When thousands of pushes wait for it, their series IDs arrive
+	// out of order, and sorting them under the lock makes each new series several times as slow. The pushes also share the
+	// lock series by series, so that all of them finish late. So a push with new series waits here until few others create
+	// series, and gives up when its context is over.
+	hasPlace := false
+	if len(db.seriesCreators) == cap(db.seriesCreators) && createsSeries(app, req.Timeseries) {
+		// Do not wait with an open appender: it would not notice that the head was compacted meanwhile.
+		if err := app.Rollback(); err != nil {
+			return nil, wrapWithUser(err, userID)
+		}
+		select {
+		case db.seriesCreators <- struct{}{}:
+			hasPlace = true
+			defer func() { <-db.seriesCreators }()
+		case <-ctx.Done():
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		app = db.Appender(ctx).(extendedAppender)
+	}
 	headMaxTime = db.Head().MaxTime()
 
 	// Ensure the appender is always released so that we don't leak TSDB head
@@ -1677,6 +1716,16 @@ func (i *Ingester) Push(ctx context.Context, req *cortexpb.WriteRequest) (*corte
 
 		// Copied labels will be empty if ref is 0.
 		if ref == 0 {
+			if !hasPlace && (len(ts.Samples) > 0 || len(ts.Histograms) > 0) {
+				select {
+				case db.seriesCreators <- struct{}{}:
+					hasPlace = true
+					defer func() { <-db.seriesCreators }()
+				default:
+					// The last place went to another push since the check above. Few pushes can get here, so this one goes on.
+				}
+			}
+
 			// Copy the label set because both TSDB and the active series tracker may retain it.
 			copiedLabels = cortexpb.FromLabelAdaptersToLabelsWithCopy(ts.Labels)
 		}
@@ -3140,6 +3189,9 @@ func (i *Ingester) createTSDB(userID string) (*userTSDB, error) {
 		trackerCounter:      newTrackerCounter(),
 		ingestedAPISamples:  util_math.NewEWMARate(0.2, i.cfg.RateUpdatePeriod),
 		ingestedRuleSamples: util_math.NewEWMARate(0.2, i.cfg.RateUpdatePeriod),
+
+		// More than one for each core, because a push can also wait while it has a place, for example for a query.
+		seriesCreators: make(chan struct{}, 4*runtime.GOMAXPROCS(0)),
 
 		instanceLimitsFn:             i.getInstanceLimits,
 		instanceSeriesCount:          &i.TSDBState.seriesCount,
