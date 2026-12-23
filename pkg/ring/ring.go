@@ -490,8 +490,12 @@ func (r *Ring) Get(key uint32, op Operation, bufDescs []InstanceDesc, bufHosts [
 			}
 		}
 
-		distinctHosts = append(distinctHosts, info.InstanceID)
 		instance := r.ringDesc.Ingesters[info.InstanceID]
+		if instance.State == READONLY && op.ShouldExtendReplicaSetOnState(READONLY) && !op.IsInstanceInStateHealthy(READONLY) {
+			// The strategy would only filter it out again, which gets slow when most instances are READONLY.
+			continue
+		}
+		distinctHosts = append(distinctHosts, info.InstanceID)
 
 		// Check whether the replica set should be extended given we're including
 		// this instance.

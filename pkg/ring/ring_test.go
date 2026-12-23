@@ -2956,6 +2956,69 @@ func TestRing_Get_NoMemoryAllocations(t *testing.T) {
 	assert.Equal(t, float64(0), numAllocs)
 }
 
+func newRingForGet(desc *Desc) *Ring {
+	return &Ring{
+		cfg:                 Config{HeartbeatTimeout: time.Hour, ZoneAwarenessEnabled: true, ReplicationFactor: 3},
+		ringDesc:            desc,
+		ringTokens:          desc.GetTokens(),
+		ringTokensByZone:    desc.getTokensByZone(),
+		ringInstanceByToken: desc.getTokensInfo(),
+		ringZones:           getZones(desc.getTokensByZone()),
+		strategy:            NewDefaultReplicationStrategy(),
+		KVClient:            &MockClient{},
+	}
+}
+
+func BenchmarkRing_Get_ReadOnlyInstances(b *testing.B) {
+	for _, numReadOnly := range []int{0, 18, 180, 630} {
+		b.Run(fmt.Sprintf("active=18/readOnly=%d", numReadOnly), func(b *testing.B) {
+			desc := &Desc{Ingesters: generateRingInstances(18+numReadOnly, 3, numTokens)}
+			for i := 19; i <= 18+numReadOnly; i++ {
+				id := fmt.Sprintf("instance-%d", i)
+				instance := desc.Ingesters[id]
+				instance.State = READONLY
+				desc.Ingesters[id] = instance
+			}
+			ring := newRingForGet(desc)
+			buf, bufHosts, bufZones := MakeBuffersForGet()
+			r := rand.New(rand.NewSource(1))
+
+			b.ReportAllocs()
+			for b.Loop() {
+				set, err := ring.Get(r.Uint32(), Write, buf, bufHosts, bufZones)
+				if err != nil || len(set.Instances) != 3 {
+					b.Fatal()
+				}
+			}
+		})
+	}
+}
+
+func TestRing_Get_WritesSkipReadOnlyInstances(t *testing.T) {
+	// The walk from key 0 passes all the READONLY instances before the ACTIVE ones.
+	desc := NewDesc()
+	for i := range uint32(30) {
+		id, state := fmt.Sprintf("instance-%d", i), READONLY
+		if i >= 27 {
+			state = ACTIVE
+		}
+		desc.AddIngester(id, id, fmt.Sprintf("zone-%d", i%3), []uint32{i + 1}, state, time.Now())
+	}
+	ring := newRingForGet(desc)
+	buf, bufHosts, bufZones := MakeBuffersForGet()
+
+	for _, op := range []Operation{Write, WriteNoExtend} {
+		var set ReplicationSet
+		var err error
+		allocs := testing.AllocsPerRun(10, func() {
+			set, err = ring.Get(0, op, buf, bufHosts, bufZones)
+		})
+		require.NoError(t, err)
+		require.ElementsMatch(t, []string{"instance-27", "instance-28", "instance-29"}, set.GetAddresses())
+		require.Zero(t, allocs)
+	}
+}
+
 // generateTokensLinear returns tokens with a linear distribution.
 func generateTokensLinear(instanceID, numInstances, numTokens int) []uint32 {
 	tokens := make([]uint32, 0, numTokens)
