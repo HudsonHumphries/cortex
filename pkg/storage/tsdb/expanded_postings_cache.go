@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"flag"
+	"hash/maphash"
 	"slices"
 	"strconv"
 	"strings"
@@ -37,6 +38,11 @@ const (
 	seedArraySize = 2 * 1024 * 1024
 
 	numOfSeedsStripes = 512
+
+	// A cache gets one stripe per minLruStripeBytes of its MaxBytes, up to maxLruStripes. The
+	// minimum keeps room for large entries: 32 MiB holds the postings of 4 million series.
+	maxLruStripes     = 16
+	minLruStripeBytes = 32 << 20
 )
 
 type ExpandedPostingsCacheMetrics struct {
@@ -170,8 +176,8 @@ type ExpandedPostingsCache interface {
 type blocksPostingsForMatchersCache struct {
 	userId string
 
-	headCache               *lruCache[[]storage.SeriesRef]
-	blocksCache             *lruCache[[]storage.SeriesRef]
+	headCache               *stripedLruCache[[]storage.SeriesRef]
+	blocksCache             *stripedLruCache[[]storage.SeriesRef]
 	postingsForMatchersFunc func(ctx context.Context, ix tsdb.IndexReader, ms ...*labels.Matcher) (index.Postings, error)
 	timeNow                 func() time.Time
 
@@ -197,8 +203,8 @@ func newBlocksPostingsForMatchersCache(userId string, cfg TSDBPostingsCacheConfi
 	}
 
 	return &blocksPostingsForMatchersCache{
-		headCache:               newLruCache[[]storage.SeriesRef](cfg.Head, "head", metrics, cfg.timeNow),
-		blocksCache:             newLruCache[[]storage.SeriesRef](cfg.Blocks, "block", metrics, cfg.timeNow),
+		headCache:               newStripedLruCache[[]storage.SeriesRef](cfg.Head, "head", metrics, cfg.timeNow),
+		blocksCache:             newStripedLruCache[[]storage.SeriesRef](cfg.Blocks, "block", metrics, cfg.timeNow),
 		postingsForMatchersFunc: cfg.PostingsForMatchers,
 		timeNow:                 cfg.timeNow,
 		lazyMatcherCfg: lazyMatcherConfig{
@@ -516,6 +522,54 @@ type cacheEntryPromise[V any] struct {
 	call      atomic.Pointer[inflight]
 	tsNanos   int64
 	sizeBytes int64
+}
+
+// stripedLruCache spreads keys over independent lruCaches, so that lookups do not all wait
+// for one lock. Each stripe evicts on its own, within an equal share of MaxBytes. An entry
+// larger than that share still reaches its callers, but it is evicted at once and can take
+// older entries of its stripe with it. The next lookup fetches it again.
+type stripedLruCache[V any] struct {
+	cfg     PostingsCacheConfig
+	name    string
+	seed    maphash.Seed
+	stripes []*lruCache[V]
+}
+
+func newStripedLruCache[V any](cfg PostingsCacheConfig, name string, metrics *ExpandedPostingsCacheMetrics, timeNow func() time.Time) *stripedLruCache[V] {
+	n := min(max(cfg.MaxBytes/minLruStripeBytes, 1), maxLruStripes)
+	c := &stripedLruCache[V]{cfg: cfg, name: name, seed: maphash.MakeSeed(), stripes: make([]*lruCache[V], n)}
+
+	stripeCfg := cfg
+	stripeCfg.MaxBytes /= n
+	for i := range c.stripes {
+		c.stripes[i] = newLruCache[V](stripeCfg, name, metrics, timeNow)
+	}
+	return c
+}
+
+func (c *stripedLruCache[V]) getPromiseForKey(k string, fetch func() (V, int64, error)) (*cacheEntryPromise[V], bool) {
+	stripe := maphash.String(c.seed, k) % uint64(len(c.stripes))
+	return c.stripes[stripe].getPromiseForKey(k, fetch)
+}
+
+func (c *stripedLruCache[V]) clear() {
+	for _, s := range c.stripes {
+		s.clear()
+	}
+}
+
+func (c *stripedLruCache[V]) expire() {
+	for _, s := range c.stripes {
+		s.expire()
+	}
+}
+
+func (c *stripedLruCache[V]) size() int {
+	n := 0
+	for _, s := range c.stripes {
+		n += s.size()
+	}
+	return n
 }
 
 // lruCache is a byte-bounded LRU with TTL. All map and list changes happen under

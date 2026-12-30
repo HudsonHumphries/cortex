@@ -356,6 +356,98 @@ func TestLruCache_FailedFetchWithWaitersIsNotCached(t *testing.T) {
 	checkLruInvariants(t, cache)
 }
 
+func newTestStripedLruCache(maxBytes int64, timeNow func() time.Time) *stripedLruCache[int] {
+	cfg := PostingsCacheConfig{Enabled: true, MaxBytes: maxBytes, Ttl: time.Hour}
+	return newStripedLruCache[int](cfg, "test", NewPostingCacheMetrics(prometheus.NewPedanticRegistry()), timeNow)
+}
+
+func TestStripedLruCache_StripesFollowMaxBytes(t *testing.T) {
+	for maxBytes, stripes := range map[int64]int{
+		0:         1,
+		10 << 20:  1,
+		63 << 20:  1,
+		64 << 20:  2,
+		500 << 20: 15,
+		4 << 30:   16,
+	} {
+		cache := newTestStripedLruCache(maxBytes, time.Now)
+		require.Len(t, cache.stripes, stripes, "max bytes %d", maxBytes)
+		for _, s := range cache.stripes {
+			require.Equal(t, maxBytes/int64(stripes), s.cfg.MaxBytes, "max bytes %d", maxBytes)
+		}
+	}
+}
+
+func TestStripedLruCache_LookupsDoNotShareOneLock(t *testing.T) {
+	cache := newTestStripedLruCache(500<<20, time.Now)
+	fetch := func() (int, int64, error) { return 1, 8, nil }
+
+	held := cache.stripes[0]
+	var others []string
+	for i := range 1000 {
+		k := "key-" + strconv.Itoa(i)
+		cache.getPromiseForKey(k, fetch)
+		if !held.contains(k) {
+			others = append(others, k)
+		}
+	}
+	for i, s := range cache.stripes {
+		require.NotZero(t, s.size(), "no key went to stripe %d", i)
+	}
+
+	held.mu.Lock()
+	defer held.mu.Unlock()
+	hits := make(chan int)
+	go func() {
+		n := 0
+		for _, k := range others {
+			if _, loaded := cache.getPromiseForKey(k, fetch); loaded {
+				n++
+			}
+		}
+		hits <- n
+	}()
+	select {
+	case n := <-hits:
+		require.Equal(t, len(others), n, "a key must stay in one stripe")
+	case <-time.After(10 * time.Second):
+		t.Fatal("lookups waited for the lock of another stripe")
+	}
+}
+
+func TestStripedLruCache_ExpireAndClearReachEveryStripe(t *testing.T) {
+	now := time.Now()
+	cache := newTestStripedLruCache(500<<20, func() time.Time { return now })
+	fill := func() {
+		for i := range 1000 {
+			cache.getPromiseForKey("key-"+strconv.Itoa(i), func() (int, int64, error) { return 1, 8, nil })
+		}
+		require.Equal(t, 1000, cache.size())
+	}
+
+	fill()
+	now = now.Add(2 * time.Hour)
+	cache.expire()
+	require.Zero(t, cache.size())
+
+	fill()
+	cache.clear()
+	require.Zero(t, cache.size())
+}
+
+func TestStripedLruCache_EntryLargerThanItsStripeIsNotKept(t *testing.T) {
+	cache := newTestStripedLruCache(500<<20, time.Now)
+	for range 2 {
+		p, loaded := cache.getPromiseForKey("large", func() (int, int64, error) { return 7, 40 << 20, nil })
+		require.False(t, loaded, "every lookup must fetch again")
+		require.Equal(t, 7, p.v)
+		require.Zero(t, cache.size())
+	}
+	for _, s := range cache.stripes {
+		checkLruInvariants(t, s)
+	}
+}
+
 // BenchmarkLruCache_BytesPerEntry reports real heap bytes per cached entry for keys of
 // about 190 bytes, alongside the bytes the cache accounts for.
 func BenchmarkLruCache_BytesPerEntry(b *testing.B) {
