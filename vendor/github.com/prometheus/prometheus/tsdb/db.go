@@ -1776,6 +1776,14 @@ func openBlocks(l *slog.Logger, dir string, loaded []*Block, chunkPool chunkenc.
 
 	corrupted = make(map[ulid.ULID]error)
 	for _, bDir := range bDirs {
+		// The meta of a block that is already open from this directory is in memory, so do not read the file again.
+		// A directory that is not named after its block goes the general way.
+		i := slices.IndexFunc(loaded, func(b *Block) bool { return b.dir == bDir && b.meta.ULID.String() == filepath.Base(bDir) })
+		if i >= 0 {
+			blocks = append(blocks, loaded[i])
+			continue
+		}
+
 		meta, _, err := readMetaFile(bDir)
 		if err != nil {
 			l.Error("Failed to read meta.json for a block during reloadBlocks. Skipping", "dir", bDir, "err", err)
