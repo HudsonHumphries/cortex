@@ -603,6 +603,14 @@ func (u *userTSDB) PreCreation(metric labels.Labels) error {
 
 // PostCreation implements SeriesLifecycleCallback interface.
 func (u *userTSDB) PostCreation(metric labels.Labels) {
+	// Expire the cached head postings of this metric before the counters below, which can wait for a
+	// lock: another push may already write to the new series, and a cached list hides those samples.
+	// Expiring here is only safe because the head adds the series to the postings before invoking
+	// this callback (prometheus/prometheus#15579); preserve that ordering when upgrading Prometheus.
+	if u.postingCache != nil {
+		u.postingCache.ExpireSeries(metric)
+	}
+
 	u.instanceSeriesCount.Inc()
 	if u.ownedSeries != nil {
 		u.ownedSeries.add(client.ShardByAllLabels(u.userID, metric))
@@ -616,12 +624,6 @@ func (u *userTSDB) PostCreation(metric labels.Labels) {
 	u.seriesInMetric.increaseSeriesForMetric(metricName)
 	u.labelSetCounter.increaseSeriesLabelSet(u, metric)
 	u.trackerCounter.increase(metric)
-
-	// Expiring here is only safe because the head adds the series to the postings before invoking
-	// this callback (prometheus/prometheus#15579); preserve that ordering when upgrading Prometheus.
-	if u.postingCache != nil {
-		u.postingCache.ExpireSeries(metric)
-	}
 }
 
 // PostDeletion implements SeriesLifecycleCallback interface.

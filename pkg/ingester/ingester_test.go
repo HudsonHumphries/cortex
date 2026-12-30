@@ -7611,6 +7611,78 @@ func TestExpendedPostingsCacheMatchers(t *testing.T) {
 	}
 }
 
+// A push that creates a series can wait in PostCreation while another push writes to the same
+// series and returns. A query must find that sample, also when it repeats a cached selector.
+func TestExpandedPostingsCache_SampleVisibleWhilePostCreationWaits(t *testing.T) {
+	for _, pod := range []string{"deleted", "new"} { // the series comes back after its deletion, or never existed
+		for _, queryAfterDeletion := range []bool{false, true} {
+			t.Run(fmt.Sprintf("pod=%s,queryAfterDeletion=%t", pod, queryAfterDeletion), func(t *testing.T) {
+				cfg := defaultIngesterTestConfig(t)
+				cfg.BlocksStorageConfig.TSDB.BlockRanges = []time.Duration{2 * time.Hour}
+				cfg.BlocksStorageConfig.TSDB.PostingsCache = cortex_tsdb.TSDBPostingsCacheConfig{
+					Head: cortex_tsdb.PostingsCacheConfig{Ttl: time.Hour, MaxBytes: 1024 * 1024, Enabled: true},
+				}
+				cfg.LifecyclerConfig.JoinAfter = 0
+
+				ctx := user.InjectOrgID(context.Background(), "test")
+				i, err := prepareIngesterWithBlocksStorage(t, cfg, prometheus.NewRegistry())
+				require.NoError(t, err)
+				require.NoError(t, services.StartAndAwaitRunning(context.Background(), i))
+				defer services.StopAndAwaitTerminated(context.Background(), i) //nolint:errcheck
+				test.Poll(t, 100*time.Millisecond, ring.ACTIVE, func() any { return i.lifecycler.GetState() })
+
+				hour := int64(time.Hour / time.Millisecond)
+				push := func(ts int64, pod string) error {
+					lbls := []labels.Labels{labels.FromStrings(labels.MetricName, "metric", "pod", pod)}
+					_, err := i.Push(ctx, cortexpb.ToWriteRequest(lbls, []cortexpb.Sample{{Value: 1, TimestampMs: ts}}, nil, nil, cortexpb.API))
+					return err
+				}
+				query := func(ts int64) int {
+					s := &mockQueryStreamServer{ctx: ctx}
+					require.NoError(t, i.QueryStream(&client.QueryRequest{StartTimestampMs: ts, EndTimestampMs: ts,
+						Matchers: []*client.LabelMatcher{{Type: client.EQUAL, Name: labels.MetricName, Value: "metric"}}}, s))
+					return len(s.series)
+				}
+
+				require.NoError(t, push(hour, "deleted"))
+				require.NoError(t, push(5*hour, "stays"))
+				require.Equal(t, 1, query(5*hour)) // the head list is cached now
+				i.compactBlocks(ctx, false, nil)
+				db, err := i.getTSDB("test")
+				require.NoError(t, err)
+				require.Equal(t, uint64(1), db.Head().NumSeries())
+				if queryAfterDeletion {
+					require.Equal(t, 1, query(5*hour))
+				}
+
+				created := make(chan error, 1)
+				visible := false
+				func() {
+					// Hold the push that creates the series in PostCreation.
+					db.trackerCounter.mu.Lock()
+					defer db.trackerCounter.mu.Unlock()
+					go func() { created <- push(8*hour, pod) }()
+					test.Poll(t, 5*time.Second, true, func() any {
+						ix, err := db.Head().Index()
+						require.NoError(t, err)
+						defer ix.Close()
+						p, err := ix.Postings(ctx, "pod", pod)
+						require.NoError(t, err)
+						return p.Next()
+					})
+					require.NoError(t, push(7*hour, pod))
+					// Retry: the postings hold the series a moment before PostCreation expires the cached list.
+					for end := time.Now().Add(time.Second); !visible && time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+						visible = query(7*hour) == 1
+					}
+				}()
+				require.NoError(t, <-created)
+				require.True(t, visible, "the acknowledged sample was hidden until PostCreation finished")
+			})
+		}
+	}
+}
+
 func TestExpendedPostingsCache(t *testing.T) {
 	cfg := defaultIngesterTestConfig(t)
 	cfg.BlocksStorageConfig.TSDB.ExpandedCachingExpireInterval = time.Second
