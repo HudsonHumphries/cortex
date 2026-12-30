@@ -148,7 +148,6 @@ func Checkpoint(logger *slog.Logger, w *WL, from, to int, keep func(id chunks.He
 	r := NewReader(sgmReader)
 
 	var (
-		series                []record.RefSeries
 		samples               []record.RefSample
 		histogramSamples      []record.RefHistogramSample
 		floatHistogramSamples []record.RefFloatHistogramSample
@@ -164,7 +163,7 @@ func Checkpoint(logger *slog.Logger, w *WL, from, to int, keep func(id chunks.He
 		latestMetadataMap = make(map[chunks.HeadSeriesRef]record.RefMetadata)
 	)
 	for r.Next() {
-		series, samples, histogramSamples, floatHistogramSamples, tstones, exemplars, metadata = series[:0], samples[:0], histogramSamples[:0], floatHistogramSamples[:0], tstones[:0], exemplars[:0], metadata[:0]
+		samples, histogramSamples, floatHistogramSamples, tstones, exemplars, metadata = samples[:0], histogramSamples[:0], floatHistogramSamples[:0], tstones[:0], exemplars[:0], metadata[:0]
 
 		// We don't reset the buffer since we batch up multiple records
 		// before writing them to the checkpoint.
@@ -174,22 +173,13 @@ func Checkpoint(logger *slog.Logger, w *WL, from, to int, keep func(id chunks.He
 
 		switch dec.Type(rec) {
 		case record.Series:
-			series, err = dec.Series(rec, series)
+			var total, kept int
+			buf, total, kept, err = record.FilterSeries(rec, buf, keep)
 			if err != nil {
 				return nil, fmt.Errorf("decode series: %w", err)
 			}
-			// Drop irrelevant series in place.
-			repl := series[:0]
-			for _, s := range series {
-				if keep(s.Ref) {
-					repl = append(repl, s)
-				}
-			}
-			if len(repl) > 0 {
-				buf = enc.Series(repl, buf)
-			}
-			stats.TotalSeries += len(series)
-			stats.DroppedSeries += len(series) - len(repl)
+			stats.TotalSeries += total
+			stats.DroppedSeries += total - kept
 
 		case record.Samples:
 			samples, err = dec.Samples(rec, samples)

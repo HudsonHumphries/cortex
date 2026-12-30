@@ -251,6 +251,37 @@ func (d *Decoder) Series(rec []byte, series []RefSeries) ([]RefSeries, error) {
 	return series, nil
 }
 
+// FilterSeries appends to buf a series record with only those series of the series record rec for which keep returns
+// true, or nothing if there are none. It copies their bytes and does not decode their labels. It also returns the number
+// of series in rec and the number of series that it kept.
+func FilterSeries(rec, buf []byte, keep func(chunks.HeadSeriesRef) bool) (_ []byte, total, kept int, err error) {
+	dec := encoding.Decbuf{B: rec}
+	if Type(dec.Byte()) != Series {
+		return nil, 0, 0, errors.New("invalid record type")
+	}
+	for len(dec.B) > 0 {
+		series := dec.B
+		ref := chunks.HeadSeriesRef(dec.Be64())
+		for n := dec.Uvarint(); n > 0 && dec.Err() == nil; n-- {
+			dec.UvarintBytes() // Name.
+			dec.UvarintBytes() // Value.
+		}
+		if dec.Err() != nil {
+			return nil, 0, 0, dec.Err()
+		}
+		total++
+		if !keep(ref) {
+			continue
+		}
+		if kept == 0 {
+			buf = append(buf, byte(Series))
+		}
+		buf = append(buf, series[:len(series)-len(dec.B)]...)
+		kept++
+	}
+	return buf, total, kept, nil
+}
+
 // Metadata appends metadata in rec to the given slice.
 func (*Decoder) Metadata(rec []byte, metadata []RefMetadata) ([]RefMetadata, error) {
 	dec := encoding.Decbuf{B: rec}
