@@ -46,6 +46,8 @@ type ExpandedPostingsCacheMetrics struct {
 	CacheMiss           *prometheus.CounterVec
 	NonCacheableQueries *prometheus.CounterVec
 	LazyMatcherQueries  prometheus.Counter
+
+	EmptyAnswersNotRemembered prometheus.Counter
 }
 
 func NewPostingCacheMetrics(r prometheus.Registerer) *ExpandedPostingsCacheMetrics {
@@ -73,6 +75,10 @@ func NewPostingCacheMetrics(r prometheus.Registerer) *ExpandedPostingsCacheMetri
 		LazyMatcherQueries: promauto.With(r).NewCounter(prometheus.CounterOpts{
 			Name: "cortex_ingester_expanded_postings_lazy_matcher_queries_total",
 			Help: "Total number of queries that used lazy matcher evaluation on cache miss.",
+		}),
+		EmptyAnswersNotRemembered: promauto.With(r).NewCounter(prometheus.CounterOpts{
+			Name: "cortex_ingester_expanded_postings_cache_empty_answers_not_remembered_total",
+			Help: "Total number of eligible queries without series that were not stored in the empty selector cache, because the checks of the head or the blocks failed.",
 		}),
 	}
 }
@@ -105,6 +111,10 @@ type TSDBPostingsCacheConfig struct {
 	// deferred. Defaults to 2 when unset.
 	LazyMatcherPresenceCostRatio int `yaml:"lazy_matcher_presence_cost_ratio"`
 
+	// EmptySelectorsMaxBytes is the memory that a tenant can use to remember selectors that match no series
+	// in the head and the blocks. It needs both caches above, and a TTL of the head cache. 0 disables it.
+	EmptySelectorsMaxBytes int64 `yaml:"empty_selectors_max_bytes"`
+
 	// The configurations below are used only for testing purpose
 	PostingsForMatchers func(ctx context.Context, ix tsdb.IndexReader, ms ...*labels.Matcher) (index.Postings, error) `yaml:"-"`
 	SeedSize            int                                                                                           `yaml:"-"`
@@ -125,6 +135,7 @@ func (cfg *TSDBPostingsCacheConfig) RegisterFlagsWithPrefix(prefix string, f *fl
 	f.IntVar(&cfg.LazyMatcherSimpleCostRatio, prefix+"expanded_postings_cache.head.lazy-matcher-simple-cost-ratio", defaultSimpleCostRatio, "[EXPERIMENTAL] Cardinality:postings ratio above which a simple regex (prefix-only, single contains) is deferred to lazy iteration. Lower = more aggressive deferral. Calibrated empirically; defaults to 6.")
 	f.IntVar(&cfg.LazyMatcherComplexCostRatio, prefix+"expanded_postings_cache.head.lazy-matcher-complex-cost-ratio", defaultComplexCostRatio, "[EXPERIMENTAL] Cardinality:postings ratio above which a complex regex (multi-substring, capture groups, character classes) is deferred. Lower = more aggressive deferral. Calibrated empirically; defaults to 2.")
 	f.IntVar(&cfg.LazyMatcherPresenceCostRatio, prefix+"expanded_postings_cache.head.lazy-matcher-presence-cost-ratio", defaultPresenceCostRatio, "[EXPERIMENTAL] Cardinality:postings ratio above which a label presence matcher (l=\"\", l!=\"\", l=~\"\", l!~\"\", l=~\".+\", l!~\".+\") is deferred. Lower = more aggressive deferral. Calibrated empirically; defaults to 2.")
+	f.Int64Var(&cfg.EmptySelectorsMaxBytes, prefix+"expanded_postings_cache.empty-selectors-max-bytes", 0, "[EXPERIMENTAL] Max bytes per tenant to remember selectors that match no series in the head and the blocks, so that a repeated query for one returns at once. Allow about 300 bytes for each such selector that is queried repeatedly. Only used if the head and the block caches are enabled and the TTL of the head cache is above 0. 0 disables.")
 }
 
 // RegisterFlagsWithPrefix adds the flags required to config this to the given FlagSet
@@ -165,6 +176,8 @@ type ExpandedPostingsCache interface {
 	PurgeExpiredItems()
 	Clear()
 	Size() int
+	// EmptySelectors returns the cache of selectors that match no series, or nil if it is disabled.
+	EmptySelectors() *EmptySelectorCache
 }
 
 type blocksPostingsForMatchersCache struct {
@@ -180,11 +193,20 @@ type blocksPostingsForMatchersCache struct {
 
 	metrics    *ExpandedPostingsCacheMetrics
 	seedByHash *seedByHash
+
+	emptySelectors *EmptySelectorCache
+}
+
+func (c *blocksPostingsForMatchersCache) EmptySelectors() *EmptySelectorCache {
+	return c.emptySelectors
 }
 
 func (c *blocksPostingsForMatchersCache) Clear() {
 	c.headCache.clear()
 	c.blocksCache.clear()
+	if c.emptySelectors != nil {
+		c.emptySelectors.clear()
+	}
 }
 
 func newBlocksPostingsForMatchersCache(userId string, cfg TSDBPostingsCacheConfig, metrics *ExpandedPostingsCacheMetrics, seedByHash *seedByHash) ExpandedPostingsCache {
@@ -194,6 +216,11 @@ func newBlocksPostingsForMatchersCache(userId string, cfg TSDBPostingsCacheConfi
 
 	if cfg.timeNow == nil {
 		cfg.timeNow = time.Now
+	}
+
+	var emptySelectors *EmptySelectorCache
+	if cfg.EmptySelectorsMaxBytes > 0 && cfg.Head.Enabled && cfg.Head.Ttl > 0 && cfg.Blocks.Enabled {
+		emptySelectors = newEmptySelectorCache(userId, cfg, metrics, seedByHash)
 	}
 
 	return &blocksPostingsForMatchersCache{
@@ -211,6 +238,7 @@ func newBlocksPostingsForMatchersCache(userId string, cfg TSDBPostingsCacheConfi
 		metrics:               metrics,
 		seedByHash:            seedByHash,
 		userId:                userId,
+		emptySelectors:        emptySelectors,
 	}
 }
 
@@ -304,7 +332,13 @@ func (c *blocksPostingsForMatchersCache) fetchPostings(blockID ulid.ULID, ix tsd
 		c.metrics.CacheHits.WithLabelValues(cache.name).Inc()
 	}
 
-	return c.result(promise)
+	return func(ctx context.Context) (index.Postings, error) {
+		p, err := c.result(promise)(ctx)
+		if err == nil && len(promise.v) == 0 {
+			recordEmptyLookup(ctx, blockID, promise.tsNanos)
+		}
+		return p, err
+	}
 }
 
 func (c *blocksPostingsForMatchersCache) result(ce *cacheEntryPromise[[]storage.SeriesRef]) func(ctx context.Context) (index.Postings, error) {
@@ -482,12 +516,16 @@ func newSeedByHash(size int) *seedByHash {
 }
 
 func (s *seedByHash) getSeed(userId string, v string) string {
+	return strconv.Itoa(s.getSeedValue(userId, v))
+}
+
+func (s *seedByHash) getSeedValue(userId string, v string) int {
 	h := memHashString(userId, v)
 	i := h % uint64(len(s.seedByHash))
 	l := i % uint64(len(s.strippedLock))
 	s.strippedLock[l].RLock()
 	defer s.strippedLock[l].RUnlock()
-	return strconv.Itoa(s.seedByHash[i])
+	return s.seedByHash[i]
 }
 
 func (s *seedByHash) incrementSeed(userId string, v string) {
