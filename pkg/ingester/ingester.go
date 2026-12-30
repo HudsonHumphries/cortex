@@ -443,6 +443,10 @@ type userTSDB struct {
 
 	postingCache cortex_tsdb.ExpandedPostingsCache
 
+	// Series deleted per metric name by the running compaction; nil when none runs.
+	deletedSeriesMtx sync.Mutex
+	deletedSeries    map[string]int
+
 	// Tracks active series per configured tracker pattern.
 	trackerCounter *trackerCounter
 
@@ -486,6 +490,7 @@ func (u *userTSDB) Close() error {
 }
 
 func (u *userTSDB) Compact(ctx context.Context) error {
+	defer u.expirePostingsOfDeletedSeries()
 	return u.db.Compact(ctx)
 }
 
@@ -525,6 +530,7 @@ func (u *userTSDB) compactHead(ctx context.Context, blockDuration int64) error {
 	}
 
 	defer u.casState(forceCompacting, active)
+	defer u.expirePostingsOfDeletedSeries()
 
 	// Ingestion of samples in parallel with forced compaction can lead to overlapping blocks,
 	// and possible invalidation of the references returned from Appender.GetRef().
@@ -642,10 +648,42 @@ func (u *userTSDB) PostDeletion(metrics map[chunks.HeadSeriesRef]labels.Labels) 
 		u.seriesInMetric.decreaseSeriesForMetric(metricName)
 		u.labelSetCounter.decreaseSeriesLabelSet(u, metric)
 		u.trackerCounter.decrease(metric)
-		// Keep the cached head postings of this metric. Every reader skips a ref whose series is gone,
-		// refs are never reused, and a series that comes back expires them in PostCreation. A head
-		// compaction can delete series of nearly every metric at once; expiring here would make the
-		// next query of each of them miss.
+		// The cached head postings of this metric stay valid: every reader skips a ref whose series is
+		// gone, refs are never reused, and a series that comes back expires them in PostCreation.
+		if u.postingCache != nil {
+			u.countDeletedSeries(metricName)
+		}
+	}
+}
+
+// maxDeletedSeriesInCachedPostings is how many series of a metric one compaction can delete without expiring
+// the cached head postings of the metric. A head compaction can delete a few series of nearly every metric, and
+// expiring them all makes the next query of each metric miss. But every query looks up each deleted series
+// of its list in vain, so after many deletions it is cheaper to fetch the list again.
+const maxDeletedSeriesInCachedPostings = 1024
+
+func (u *userTSDB) countDeletedSeries(metricName string) {
+	u.deletedSeriesMtx.Lock()
+	defer u.deletedSeriesMtx.Unlock()
+	if u.deletedSeries == nil {
+		u.deletedSeries = map[string]int{}
+	}
+	u.deletedSeries[metricName]++
+}
+
+// expirePostingsOfDeletedSeries expires the cached head postings of each metric that lost many series. Call it
+// when the compaction has returned, also with an error: the head calls PostDeletion before it removes the series
+// from its postings, so a list that is fetched in between still holds all of them.
+func (u *userTSDB) expirePostingsOfDeletedSeries() {
+	u.deletedSeriesMtx.Lock()
+	deleted := u.deletedSeries
+	u.deletedSeries = nil
+	u.deletedSeriesMtx.Unlock()
+
+	for metricName, n := range deleted {
+		if n >= maxDeletedSeriesInCachedPostings {
+			u.postingCache.ExpireSeries(labels.FromStrings(labels.MetricName, metricName))
+		}
 	}
 }
 
@@ -3201,6 +3239,7 @@ func (i *Ingester) createTSDB(userID string) (*userTSDB, error) {
 	// local blocks compaction may still take place if configured.
 	level.Info(userLogger).Log("msg", "Running compaction after WAL replay")
 	err = db.Compact(context.TODO())
+	userDB.expirePostingsOfDeletedSeries()
 	if err != nil {
 		if closeErr := db.Close(); closeErr != nil {
 			level.Warn(userLogger).Log("msg", "failed to close TSDB after compact failure", "err", closeErr)

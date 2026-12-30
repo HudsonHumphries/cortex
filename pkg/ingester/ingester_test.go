@@ -7671,6 +7671,101 @@ func TestExpandedPostingsCache_HeadEntryKeptAfterSeriesDeletion(t *testing.T) {
 	require.Equal(t, int64(1), fetches.Load(), "the head entry was fetched again after the deletion")
 }
 
+// The head calls PostDeletion before it removes the series from its postings. A list that is fetched in
+// between holds every deleted series, so it must not stay cached after the compaction.
+func TestExpandedPostingsCache_NoDeletedSeriesAfterLargeDeletion(t *testing.T) {
+	for _, compactionFails := range []bool{false, true} {
+		t.Run(fmt.Sprintf("compactionFails=%t", compactionFails), func(t *testing.T) {
+			cfg := defaultIngesterTestConfig(t)
+			cfg.BlocksStorageConfig.TSDB.HeadCompactionInterval = time.Hour // Long enough to not be reached during the test.
+			cfg.BlocksStorageConfig.TSDB.BlockRanges = []time.Duration{2 * time.Hour}
+			cfg.BlocksStorageConfig.TSDB.StripeSize = 2
+			cfg.BlocksStorageConfig.TSDB.PostingsCache = cortex_tsdb.TSDBPostingsCacheConfig{
+				Head: cortex_tsdb.PostingsCacheConfig{Ttl: time.Hour, MaxBytes: 1024 * 1024, Enabled: true},
+			}
+			fetched := atomic.Int64{} // the length of the last list that was fetched
+			cfg.BlocksStorageConfig.TSDB.PostingsCache.PostingsForMatchers = func(ctx context.Context, ix tsdb.IndexReader, ms ...*labels.Matcher) (index.Postings, error) {
+				p, err := tsdb.PostingsForMatchers(ctx, ix, ms...)
+				if err != nil {
+					return nil, err
+				}
+				refs, err := index.ExpandPostings(p)
+				fetched.Store(int64(len(refs)))
+				return index.NewListPostings(refs), err
+			}
+			cfg.LifecyclerConfig.JoinAfter = 0
+
+			ctx := user.InjectOrgID(context.Background(), "test")
+			i, err := prepareIngesterWithBlocksStorage(t, cfg, prometheus.NewRegistry())
+			require.NoError(t, err)
+			require.NoError(t, services.StartAndAwaitRunning(context.Background(), i))
+			defer services.StopAndAwaitTerminated(context.Background(), i) //nolint:errcheck
+			test.Poll(t, 100*time.Millisecond, ring.ACTIVE, func() any { return i.lifecycler.GetState() })
+
+			// The head deletes series stripe by stripe, and calls PostDeletion after each stripe. Put "metric" in the
+			// first stripe and "other" in the second, so that all of "metric" is deleted when "other" is.
+			series := func(metric string, stripe uint64, n int) (lbls []labels.Labels) {
+				for k := 0; len(lbls) < n; k++ {
+					if l := labels.FromStrings(labels.MetricName, metric, "pod", fmt.Sprintf("p%d", k)); l.Hash()%2 == stripe {
+						lbls = append(lbls, l)
+					}
+				}
+				return lbls
+			}
+			hour := int64(time.Hour / time.Millisecond)
+			push := func(ts int64, lbls []labels.Labels) {
+				samples := make([]cortexpb.Sample, len(lbls))
+				for k := range samples {
+					samples[k] = cortexpb.Sample{Value: 1, TimestampMs: ts}
+				}
+				_, err := i.Push(ctx, cortexpb.ToWriteRequest(lbls, samples, nil, nil, cortexpb.API))
+				require.NoError(t, err)
+			}
+			query := func() int {
+				s := &mockQueryStreamServer{ctx: ctx}
+				require.NoError(t, i.QueryStream(&client.QueryRequest{StartTimestampMs: 5 * hour, EndTimestampMs: 5 * hour,
+					Matchers: []*client.LabelMatcher{{Type: client.EQUAL, Name: labels.MetricName, Value: "metric"}}}, s))
+				return len(s.series)
+			}
+
+			const running = 10
+			const all = running + maxDeletedSeriesInCachedPostings
+			lbls := series("metric", 0, all)
+			push(hour, append(series("other", 1, 1), lbls...))
+			push(5*hour, lbls[:running])
+
+			db, err := i.getTSDB("test")
+			require.NoError(t, err)
+			compacted := make(chan error, 1)
+			func() {
+				// Hold the compaction in the PostDeletion call for "other".
+				shard := db.seriesInMetric.getShard("other")
+				shard.mtx.Lock()
+				defer shard.mtx.Unlock()
+				go func() { compacted <- db.Compact(ctx) }()
+				test.Poll(t, 10*time.Second, int64(running), func() any { return db.instanceSeriesCount.Load() })
+				require.Equal(t, running, query())
+				require.Equal(t, int64(all), fetched.Load())
+				if compactionFails {
+					require.NoError(t, os.Rename(db.db.Dir(), db.db.Dir()+".away"))
+				}
+			}()
+			err = <-compacted
+			if compactionFails {
+				require.Error(t, err)
+				require.NoError(t, os.Rename(db.db.Dir()+".away", db.db.Dir()))
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, uint64(running), db.Head().NumSeries())
+
+			require.Equal(t, running, query())
+			require.Equal(t, int64(running), fetched.Load(), "the cached list still has deleted series")
+			require.Empty(t, db.deletedSeries)
+		})
+	}
+}
+
 // A push that creates a series can wait in PostCreation while another push writes to the same
 // series and returns. A query must find that sample, also when it repeats a cached selector.
 func TestExpandedPostingsCache_SampleVisibleWhilePostCreationWaits(t *testing.T) {
