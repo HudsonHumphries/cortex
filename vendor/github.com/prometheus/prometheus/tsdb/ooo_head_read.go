@@ -303,7 +303,7 @@ type OOOCompactionHead struct {
 // 4. Cuts a new WBL file for the OOO WBL.
 // All the above together have a bit of CPU and memory overhead, and can have a bit of impact
 // on the sample append latency. So call NewOOOCompactionHead only right before compaction.
-func NewOOOCompactionHead(ctx context.Context, head *Head) (*OOOCompactionHead, error) {
+func NewOOOCompactionHead(_ context.Context, head *Head) (*OOOCompactionHead, error) {
 	ch := &OOOCompactionHead{
 		head:       head,
 		chunkRange: head.chunkRange.Load(),
@@ -319,60 +319,60 @@ func NewOOOCompactionHead(ctx context.Context, head *Head) (*OOOCompactionHead, 
 		ch.lastWBLFile = lastWBLFile
 	}
 
-	hr := headIndexReader{head: head, mint: ch.mint, maxt: ch.maxt}
-	n, v := index.AllPostingsKey()
-	// TODO: filter to series with OOO samples, before sorting.
-	p, err := hr.Postings(ctx, n, v)
-	if err != nil {
-		return nil, err
-	}
-	p = hr.SortedPostings(p)
-
+	// Walk the series map and not the postings list of all series: creating a series can move entries of that list while it
+	// is read, so a series could be seen twice or not at all.
+	// The locks are taken as in mmapHeadChunks: stripe, then series. Head GC takes a stripe lock while it holds a series lock,
+	// but it cannot run at the same time: DB.cmtx is held for both.
 	var lastSeq, lastOff int
-	for p.Next() {
-		seriesRef := p.At()
-		ms := head.series.getByID(chunks.HeadSeriesRef(seriesRef))
-		if ms == nil {
-			continue
-		}
+	for i := 0; i < head.series.size; i++ {
+		head.series.locks[i].RLock()
+		for _, ms := range head.series.series[i] {
+			// M-map the in-memory chunk and keep track of the last one.
+			// Also build the block ranges -> series map.
+			// TODO: consider having a lock specifically for ooo data.
+			ms.Lock()
 
-		// M-map the in-memory chunk and keep track of the last one.
-		// Also build the block ranges -> series map.
-		// TODO: consider having a lock specifically for ooo data.
-		ms.Lock()
+			if ms.ooo == nil {
+				ms.Unlock()
+				continue
+			}
 
-		if ms.ooo == nil {
-			ms.Unlock()
-			continue
-		}
-
-		var lastMmapRef chunks.ChunkDiskMapperRef
-		mmapRefs := ms.mmapCurrentOOOHeadChunk(head.chunkDiskMapper, head.logger)
-		if len(mmapRefs) == 0 && len(ms.ooo.oooMmappedChunks) > 0 {
-			// Nothing was m-mapped. So take the mmapRef from the existing slice if it exists.
-			mmapRefs = []chunks.ChunkDiskMapperRef{ms.ooo.oooMmappedChunks[len(ms.ooo.oooMmappedChunks)-1].ref}
-		}
-		if len(mmapRefs) == 0 {
-			lastMmapRef = 0
-		} else {
-			lastMmapRef = mmapRefs[len(mmapRefs)-1]
-		}
-		seq, off := lastMmapRef.Unpack()
-		if seq > lastSeq || (seq == lastSeq && off > lastOff) {
-			ch.lastMmapRef, lastSeq, lastOff = lastMmapRef, seq, off
-		}
-		if len(ms.ooo.oooMmappedChunks) > 0 {
-			ch.postings = append(ch.postings, seriesRef)
-			for _, c := range ms.ooo.oooMmappedChunks {
-				if c.minTime < ch.mint {
-					ch.mint = c.minTime
-				}
-				if c.maxTime > ch.maxt {
-					ch.maxt = c.maxTime
+			var lastMmapRef chunks.ChunkDiskMapperRef
+			mmapRefs := ms.mmapCurrentOOOHeadChunk(head.chunkDiskMapper, head.logger)
+			if len(mmapRefs) == 0 && len(ms.ooo.oooMmappedChunks) > 0 {
+				// Nothing was m-mapped. So take the mmapRef from the existing slice if it exists.
+				mmapRefs = []chunks.ChunkDiskMapperRef{ms.ooo.oooMmappedChunks[len(ms.ooo.oooMmappedChunks)-1].ref}
+			}
+			if len(mmapRefs) == 0 {
+				lastMmapRef = 0
+			} else {
+				lastMmapRef = mmapRefs[len(mmapRefs)-1]
+			}
+			seq, off := lastMmapRef.Unpack()
+			if seq > lastSeq || (seq == lastSeq && off > lastOff) {
+				ch.lastMmapRef, lastSeq, lastOff = lastMmapRef, seq, off
+			}
+			if len(ms.ooo.oooMmappedChunks) > 0 {
+				ch.postings = append(ch.postings, storage.SeriesRef(ms.ref))
+				for _, c := range ms.ooo.oooMmappedChunks {
+					if c.minTime < ch.mint {
+						ch.mint = c.minTime
+					}
+					if c.maxTime > ch.maxt {
+						ch.maxt = c.maxTime
+					}
 				}
 			}
+			ms.Unlock()
 		}
-		ms.Unlock()
+		head.series.locks[i].RUnlock()
+	}
+
+	// Sort only the series that have out-of-order samples: most heads have few of them, or none.
+	hr := headIndexReader{head: head, mint: ch.mint, maxt: ch.maxt}
+	var err error
+	if ch.postings, err = index.ExpandPostings(hr.SortedPostings(index.NewListPostings(ch.postings))); err != nil {
+		return nil, fmt.Errorf("sort postings: %w", err)
 	}
 
 	return ch, nil
