@@ -642,9 +642,10 @@ func (u *userTSDB) PostDeletion(metrics map[chunks.HeadSeriesRef]labels.Labels) 
 		u.seriesInMetric.decreaseSeriesForMetric(metricName)
 		u.labelSetCounter.decreaseSeriesLabelSet(u, metric)
 		u.trackerCounter.decrease(metric)
-		if u.postingCache != nil {
-			u.postingCache.ExpireSeries(metric)
-		}
+		// Keep the cached head postings of this metric. Every reader skips a ref whose series is gone,
+		// refs are never reused, and a series that comes back expires them in PostCreation. A head
+		// compaction can delete series of nearly every metric at once; expiring here would make the
+		// next query of each of them miss.
 	}
 }
 

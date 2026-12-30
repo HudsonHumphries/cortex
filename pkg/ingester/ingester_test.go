@@ -7611,6 +7611,66 @@ func TestExpendedPostingsCacheMatchers(t *testing.T) {
 	}
 }
 
+// A head compaction deletes the series whose samples all moved to the block. The cached head
+// postings of their metric must stay in use (no refetch) and still give the right series.
+func TestExpandedPostingsCache_HeadEntryKeptAfterSeriesDeletion(t *testing.T) {
+	cfg := defaultIngesterTestConfig(t)
+	cfg.BlocksStorageConfig.TSDB.BlockRanges = []time.Duration{2 * time.Hour}
+	cfg.BlocksStorageConfig.TSDB.PostingsCache = cortex_tsdb.TSDBPostingsCacheConfig{
+		Head: cortex_tsdb.PostingsCacheConfig{Ttl: time.Hour, MaxBytes: 1024 * 1024, Enabled: true},
+	}
+	fetches := atomic.Int64{}
+	cfg.BlocksStorageConfig.TSDB.PostingsCache.PostingsForMatchers = func(ctx context.Context, ix tsdb.IndexReader, ms ...*labels.Matcher) (index.Postings, error) {
+		fetches.Add(1)
+		return tsdb.PostingsForMatchers(ctx, ix, ms...)
+	}
+	cfg.LifecyclerConfig.JoinAfter = 0
+
+	ctx := user.InjectOrgID(context.Background(), "test")
+	i, err := prepareIngesterWithBlocksStorage(t, cfg, prometheus.NewRegistry())
+	require.NoError(t, err)
+	require.NoError(t, services.StartAndAwaitRunning(context.Background(), i))
+	defer services.StopAndAwaitTerminated(context.Background(), i) //nolint:errcheck
+	test.Poll(t, 100*time.Millisecond, ring.ACTIVE, func() any { return i.lifecycler.GetState() })
+
+	push := func(ts int64, n int) {
+		lbls := make([]labels.Labels, 0, n)
+		samples := make([]cortexpb.Sample, 0, n)
+		for k := range n {
+			lbls = append(lbls, labels.FromStrings(labels.MetricName, "metric", "pod", fmt.Sprintf("p%d", k)))
+			samples = append(samples, cortexpb.Sample{Value: 1, TimestampMs: ts})
+		}
+		_, err := i.Push(ctx, cortexpb.ToWriteRequest(lbls, samples, nil, nil, cortexpb.API))
+		require.NoError(t, err)
+	}
+	hour := int64(time.Hour / time.Millisecond)
+	query := func(ts int64) []string { // the pods with a sample at ts
+		s := &mockQueryStreamServer{ctx: ctx}
+		require.NoError(t, i.QueryStream(&client.QueryRequest{StartTimestampMs: ts, EndTimestampMs: ts,
+			Matchers: []*client.LabelMatcher{{Type: client.EQUAL, Name: labels.MetricName, Value: "metric"}}}, s))
+		pods := []string{}
+		for _, series := range s.series {
+			pods = append(pods, cortexpb.FromLabelAdaptersToLabels(series.Labels).Get("pod"))
+		}
+		return pods
+	}
+
+	push(hour, 10)
+	require.Len(t, query(hour), 10) // the cached list has all ten pods
+	require.Equal(t, int64(1), fetches.Load())
+	push(5*hour, 5) // five of them are still running four hours later
+
+	// The head spans more than 3 h, so this writes the first 2 h to a block and deletes the
+	// five series that have nothing left in the head.
+	i.compactBlocks(ctx, false, nil)
+	db, err := i.getTSDB("test")
+	require.NoError(t, err)
+	require.Equal(t, uint64(5), db.Head().NumSeries())
+
+	require.ElementsMatch(t, []string{"p0", "p1", "p2", "p3", "p4"}, query(5*hour)) // only the head has 5 h
+	require.Equal(t, int64(1), fetches.Load(), "the head entry was fetched again after the deletion")
+}
+
 // A push that creates a series can wait in PostCreation while another push writes to the same
 // series and returns. A query must find that sample, also when it repeats a cached selector.
 func TestExpandedPostingsCache_SampleVisibleWhilePostCreationWaits(t *testing.T) {
