@@ -3529,6 +3529,12 @@
                   },
                   "type": "object"
                 },
+                "empty_selectors_max_bytes": {
+                  "default": 0,
+                  "description": "[EXPERIMENTAL] Max bytes per tenant to remember selectors that match no series in the head and the blocks, so that a repeated query for one returns at once. Allow about 300 bytes for each such selector that is queried repeatedly. Only used if the head and the block caches are enabled and the TTL of the head cache is above 0. 0 disables.",
+                  "type": "number",
+                  "x-cli-flag": "blocks-storage.expanded_postings_cache.empty-selectors-max-bytes"
+                },
                 "head": {
                   "description": "If enabled, ingesters will cache expanded postings for the head block. Only queries with an equal matcher for metric __name__ are cached.",
                   "properties": {

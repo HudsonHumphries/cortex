@@ -2651,6 +2651,18 @@ func (i *Ingester) QueryStream(req *client.QueryRequest, stream client.Ingester_
 }
 
 func (i *Ingester) queryStream(ctx context.Context, userID string, req *client.QueryRequest, stream client.Ingester_QueryStreamServer, spanlog *spanlogger.SpanLogger) error {
+	db, err := i.getTSDB(userID)
+	if err != nil || db == nil || db.acquireReadLock() != nil {
+		db = nil
+	} else {
+		defer db.releaseReadLock()
+	}
+
+	lookup, empty := i.lookupEmptySelector(db, req)
+	if empty {
+		return i.answerEmptySelector(ctx, spanlog)
+	}
+
 	from, through, matchers, err := client.FromQueryRequest(i.matchersCache, req)
 	if err != nil {
 		return err
@@ -2665,15 +2677,13 @@ func (i *Ingester) queryStream(ctx context.Context, userID string, req *client.Q
 
 	i.metrics.queries.Inc()
 
-	db, err := i.getTSDB(userID)
-	if err != nil || db == nil {
+	if db == nil {
 		return nil
 	}
 
-	if err := db.acquireReadLock(); err != nil {
-		return nil
+	if lookup != nil {
+		ctx = lookup.WithContext(ctx)
 	}
-	defer db.releaseReadLock()
 
 	numSamples := 0
 	numSeries := 0
@@ -2685,6 +2695,15 @@ func (i *Ingester) queryStream(ctx context.Context, userID string, req *client.Q
 		return err
 	}
 
+	if lookup != nil && numSeries == 0 {
+		lookup.Remember()
+	}
+
+	i.observeQuery(spanlog, numSeries, numSamples, totalDataBytes, numChunks)
+	return nil
+}
+
+func (i *Ingester) observeQuery(spanlog *spanlogger.SpanLogger, numSeries, numSamples, totalDataBytes, numChunks int) {
 	i.metrics.queriedSeries.Observe(float64(numSeries))
 	i.metrics.queriedSamples.Observe(float64(numSamples))
 	i.metrics.queriedChunks.Observe(float64(numChunks))
@@ -2693,7 +2712,6 @@ func (i *Ingester) queryStream(ctx context.Context, userID string, req *client.Q
 	spanlog.SetTag("samples", numSamples)
 	spanlog.SetTag("data_bytes", totalDataBytes)
 	spanlog.SetTag("chunks", numChunks)
-	return nil
 }
 
 func (i *Ingester) trackInflightQueryRequest() (func(), error) {

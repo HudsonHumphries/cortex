@@ -154,6 +154,8 @@ Currently experimental features are:
   - `-blocks-storage.expanded_postings_cache.head.lazy-matcher-simple-cost-ratio` (int) CLI flag
   - `-blocks-storage.expanded_postings_cache.head.lazy-matcher-complex-cost-ratio` (int) CLI flag
   - `-blocks-storage.expanded_postings_cache.head.lazy-matcher-presence-cost-ratio` (int) CLI flag
+- Ingester: Empty selector cache
+  - `-blocks-storage.expanded_postings_cache.empty-selectors-max-bytes` (int) CLI flag
 - Ingester: Ring ownership for limits
   - `-ingester.use-ring-ownership-for-limits` (boolean) CLI flag
   - `-ingester.owned-series-limit-enabled` (boolean) CLI flag

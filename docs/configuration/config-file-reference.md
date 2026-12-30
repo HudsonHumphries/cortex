@@ -3070,6 +3070,14 @@ tsdb:
     # CLI flag: -blocks-storage.expanded_postings_cache.head.lazy-matcher-presence-cost-ratio
     [lazy_matcher_presence_cost_ratio: <int> | default = 2]
 
+    # [EXPERIMENTAL] Max bytes per tenant to remember selectors that match no
+    # series in the head and the blocks, so that a repeated query for one
+    # returns at once. Allow about 300 bytes for each such selector that is
+    # queried repeatedly. Only used if the head and the block caches are enabled
+    # and the TTL of the head cache is above 0. 0 disables.
+    # CLI flag: -blocks-storage.expanded_postings_cache.empty-selectors-max-bytes
+    [empty_selectors_max_bytes: <int> | default = 0]
+
 users_scanner:
   # Strategy to use to scan users. Supported values are: list, user_index.
   # CLI flag: -blocks-storage.users-scanner.strategy
