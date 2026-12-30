@@ -3058,8 +3058,26 @@ func (i *Ingester) getOrCreateTSDB(userID string, force bool) (*userTSDB, error)
 	return db, nil
 }
 
+// maxDistributorClockLead is how far the clock of a distributor may be ahead of the ingester's
+// without a query missing a sample because of outOfOrderBlockEndsBefore.
+const maxDistributorClockLead = time.Minute
+
+// outOfOrderBlockEndsBefore reports whether an out-of-order block has no samples at or after mint.
+// The time range of such a block is the whole block range its samples fall in, which can end long
+// after the last sample. A distributor accepted each sample before the block got its ULID, so none
+// is newer than the ULID time plus the creation grace period, on the distributor's clock.
+func (i *Ingester) outOfOrderBlockEndsBefore(userID string, meta tsdb.BlockMeta, mint int64) bool {
+	return meta.Compaction.FromOutOfOrder() &&
+		mint > int64(meta.ULID.Time())+i.limits.CreationGracePeriod(userID).Milliseconds()+maxDistributorClockLead.Milliseconds()
+}
+
 func (i *Ingester) blockChunkQuerierFunc(userId string) tsdb.BlockChunkQuerierFunc {
 	return func(b tsdb.BlockReader, mint, maxt int64) (storage.ChunkQuerier, error) {
+		// Without this block, a query that only needs the head has nothing to merge, so its series are not sorted.
+		if i.outOfOrderBlockEndsBefore(userId, b.Meta(), mint) {
+			return storage.NoopChunkedQuerier(), nil
+		}
+
 		db, err := i.getTSDB(userId)
 
 		var postingCache cortex_tsdb.ExpandedPostingsCache

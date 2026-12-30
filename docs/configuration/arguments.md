@@ -379,7 +379,7 @@ Valid per-tenant limits are (with their corresponding flags for default values):
 - `reject_old_samples_max_age` / `-validation.reject-old-samples.max-age`
 - `creation_grace_period` / `-validation.create-grace-period`
 
-  Also enforced by the distributor; limits on how far in the past (and future) timestamps that we accept can be.
+  Also enforced by the distributor; limits on how far in the past (and future) timestamps that we accept can be. The ingester uses `creation_grace_period` too, to find the blocks of out-of-order samples that a query can skip, so set it there to at least the value of the distributor. When you lower it, keep the old value on the ingesters until they no longer serve the blocks written before the change.
 
 - `max_series_per_user` / `-ingester.max-series-per-user`
 - `max_series_per_metric` / `-ingester.max-series-per-metric`
