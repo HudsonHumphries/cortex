@@ -21,6 +21,7 @@ import (
 	"hash"
 	"hash/crc32"
 	"io"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -121,15 +122,14 @@ type Writer struct {
 	// For the main index file.
 	f *FileWriter
 
-	// Temporary file for postings.
+	// Temporary file for the runs of label values that the postings are made from.
 	fP *FileWriter
 	// Temporary file for posting offsets table.
 	fPO   *FileWriter
 	cntPO uint64
 
-	toc           TOC
-	stage         indexWriterStage
-	postingsStart uint64 // Due to padding, can differ from TOC entry.
+	toc   TOC
+	stage indexWriterStage
 
 	// Reusable memory.
 	buf1 encoding.Encbuf
@@ -141,7 +141,9 @@ type Writer struct {
 	lastSymbol  string
 	symbolCache map[string]uint32 // From symbol to index in table.
 
-	labelNames map[string]uint64 // Label names, and their usage.
+	columns      map[string]*labelColumn // From label name to its values.
+	seriesLabels []seriesLabel           // The labels of the series that was added last.
+	offsets      []uint32                // Where each series is, in units of seriesByteAlign.
 
 	// Hold last series to validate that clients insert new series in order.
 	lastSeries    labels.Labels
@@ -213,7 +215,7 @@ func NewWriterWithEncoder(ctx context.Context, fn string, encoder PostingsEncode
 	if err != nil {
 		return nil, err
 	}
-	// Temporary file for postings.
+	// Temporary file for the runs of label values.
 	fP, err := NewFileWriter(fn + "_tmp_p")
 	if err != nil {
 		return nil, err
@@ -239,7 +241,7 @@ func NewWriterWithEncoder(ctx context.Context, fn string, encoder PostingsEncode
 		buf2: encoding.Encbuf{B: make([]byte, 0, 1<<22)},
 
 		symbolCache:     make(map[string]uint32, 1<<16),
-		labelNames:      make(map[string]uint64, 1<<8),
+		columns:         make(map[string]*labelColumn, 1<<8),
 		crc32:           newCRC32(),
 		postingsEncoder: encoder,
 	}
@@ -386,12 +388,6 @@ func (w *Writer) ensureStage(s indexWriterStage) error {
 
 	case idxStageDone:
 		w.toc.LabelIndices = w.f.pos
-		// LabelIndices generation depends on the posting offset
-		// table produced at this stage.
-		if err := w.writePostingsToTmpFiles(); err != nil {
-			return err
-		}
-
 		w.toc.Postings = w.f.pos
 		if err := w.writePostings(); err != nil {
 			return err
@@ -462,22 +458,7 @@ func (w *Writer) AddSeries(ref storage.SeriesRef, lset labels.Labels, chunks ...
 
 	w.buf2.Reset()
 	w.buf2.PutUvarint(lset.Len())
-
-	if err := lset.Validate(func(l labels.Label) error {
-		nameIndex, ok := w.symbolCache[l.Name]
-		if !ok {
-			return fmt.Errorf("symbol entry for %q does not exist", l.Name)
-		}
-		w.labelNames[l.Name]++
-		w.buf2.PutUvarint32(nameIndex)
-
-		valueIndex, ok := w.symbolCache[l.Value]
-		if !ok {
-			return fmt.Errorf("symbol entry for %q does not exist", l.Value)
-		}
-		w.buf2.PutUvarint32(valueIndex)
-		return nil
-	}); err != nil {
+	if err := w.putLabels(lset); err != nil {
 		return err
 	}
 
@@ -597,10 +578,7 @@ func (w *Writer) writePostingsOffsetTable() error {
 		return err
 	}
 
-	// Copy over the tmp posting offset table, however we need to
-	// adjust the offsets.
-	adjustment := w.postingsStart
-
+	// Copy over the tmp posting offset table.
 	w.buf1.Reset()
 	w.crc32.Reset()
 	w.buf1.PutBE32int(int(w.cntPO)) // Count.
@@ -618,22 +596,10 @@ func (w *Writer) writePostingsOffsetTable() error {
 			f.Close()
 		}
 	}()
-	d := encoding.NewDecbufRaw(realByteSlice(f.Bytes()), int(w.fPO.pos))
-	cnt := w.cntPO
-	for d.Err() == nil && cnt > 0 {
-		w.buf1.Reset()
-		w.buf1.PutUvarint(d.Uvarint())                     // Keycount.
-		w.buf1.PutUvarintStr(yoloString(d.UvarintBytes())) // Label name.
-		w.buf1.PutUvarintStr(yoloString(d.UvarintBytes())) // Label value.
-		w.buf1.PutUvarint64(d.Uvarint64() + adjustment)    // Offset.
-		w.buf1.WriteToHash(w.crc32)
-		if err := w.write(w.buf1.Get()); err != nil {
-			return err
-		}
-		cnt--
-	}
-	if d.Err() != nil {
-		return d.Err()
+	table := f.Bytes()[:w.fPO.pos]
+	w.crc32.Write(table)
+	if err := w.write(table); err != nil {
+		return err
 	}
 
 	// Cleanup temporary file.
@@ -693,132 +659,6 @@ func (w *Writer) writeTOC() error {
 	return w.write(w.buf1.Get())
 }
 
-func (w *Writer) writePostingsToTmpFiles() error {
-	names := make([]string, 0, len(w.labelNames))
-	for n := range w.labelNames {
-		names = append(names, n)
-	}
-	slices.Sort(names)
-
-	if err := w.f.Flush(); err != nil {
-		return err
-	}
-	f, err := fileutil.OpenMmapFile(w.f.name)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-
-	// Write out the special all posting.
-	offsets := []uint32{}
-	d := encoding.NewDecbufRaw(realByteSlice(f.Bytes()), int(w.toc.LabelIndices))
-	d.Skip(int(w.toc.Series))
-	for d.Len() > 0 {
-		d.ConsumePadding()
-		startPos := w.toc.LabelIndices - uint64(d.Len())
-		if startPos%seriesByteAlign != 0 {
-			return fmt.Errorf("series not 16-byte aligned at %d", startPos)
-		}
-		offsets = append(offsets, uint32(startPos/seriesByteAlign))
-		// Skip to next series.
-		x := d.Uvarint()
-		d.Skip(x + crc32.Size)
-		if err := d.Err(); err != nil {
-			return err
-		}
-	}
-	if err := w.writePosting("", "", offsets); err != nil {
-		return err
-	}
-	maxPostings := uint64(len(offsets)) // No label name can have more postings than this.
-
-	for len(names) > 0 {
-		batchNames := []string{}
-		var c uint64
-		// Try to bunch up label names into one loop, but avoid
-		// using more memory than a single label name can.
-		for len(names) > 0 {
-			if w.labelNames[names[0]]+c > maxPostings {
-				if c > 0 {
-					break
-				}
-				return fmt.Errorf("corruption detected when writing postings to index: label %q has %d uses, but maxPostings is %d", names[0], w.labelNames[names[0]], maxPostings)
-			}
-			batchNames = append(batchNames, names[0])
-			c += w.labelNames[names[0]]
-			names = names[1:]
-		}
-
-		nameSymbols := map[uint32]string{}
-		for _, name := range batchNames {
-			sid, ok := w.symbolCache[name]
-			if !ok {
-				return fmt.Errorf("symbol entry for %q does not exist", name)
-			}
-			nameSymbols[sid] = name
-		}
-		// Label name -> label value -> positions.
-		postings := map[uint32]map[uint32][]uint32{}
-
-		d := encoding.NewDecbufRaw(realByteSlice(f.Bytes()), int(w.toc.LabelIndices))
-		d.Skip(int(w.toc.Series))
-		for d.Len() > 0 {
-			d.ConsumePadding()
-			startPos := w.toc.LabelIndices - uint64(d.Len())
-			l := d.Uvarint() // Length of this series in bytes.
-			startLen := d.Len()
-
-			// See if label names we want are in the series.
-			numLabels := d.Uvarint()
-			for range numLabels {
-				lno := uint32(d.Uvarint())
-				lvo := uint32(d.Uvarint())
-
-				if _, ok := nameSymbols[lno]; ok {
-					if _, ok := postings[lno]; !ok {
-						postings[lno] = map[uint32][]uint32{}
-					}
-					postings[lno][lvo] = append(postings[lno][lvo], uint32(startPos/seriesByteAlign))
-				}
-			}
-			// Skip to next series.
-			d.Skip(l - (startLen - d.Len()) + crc32.Size)
-			if err := d.Err(); err != nil {
-				return err
-			}
-		}
-
-		for _, name := range batchNames {
-			// Write out postings for this label name.
-			sid, ok := w.symbolCache[name]
-			if !ok {
-				return fmt.Errorf("symbol entry for %q does not exist", name)
-			}
-			values := make([]uint32, 0, len(postings[sid]))
-			for v := range postings[sid] {
-				values = append(values, v)
-			}
-			// Symbol numbers are in order, so the strings will also be in order.
-			slices.Sort(values)
-			for _, v := range values {
-				value, err := w.symbols.Lookup(v)
-				if err != nil {
-					return err
-				}
-				if err := w.writePosting(name, value, postings[sid][v]); err != nil {
-					return err
-				}
-			}
-		}
-		select {
-		case <-w.ctx.Done():
-			return w.ctx.Err()
-		default:
-		}
-	}
-	return nil
-}
-
 // EncodePostingsRaw uses the "basic" postings list encoding format with no compression:
 // <BE uint32 len X><BE uint32 0><BE uint32 1>...<BE uint32 X-1>.
 func EncodePostingsRaw(e *encoding.Encbuf, offs []uint32) error {
@@ -835,7 +675,7 @@ func EncodePostingsRaw(e *encoding.Encbuf, offs []uint32) error {
 
 func (w *Writer) writePosting(name, value string, offs []uint32) error {
 	// Align beginning to 4 bytes for more efficient postings list scans.
-	if err := w.fP.AddPadding(4); err != nil {
+	if err := w.f.AddPadding(4); err != nil {
 		return err
 	}
 
@@ -844,7 +684,7 @@ func (w *Writer) writePosting(name, value string, offs []uint32) error {
 	w.buf1.PutUvarint(2)
 	w.buf1.PutUvarintStr(name)
 	w.buf1.PutUvarintStr(value)
-	w.buf1.PutUvarint64(w.fP.pos) // This is relative to the postings tmp file, not the final index file.
+	w.buf1.PutUvarint64(w.f.pos)
 	if err := w.fPO.Write(w.buf1.Get()); err != nil {
 		return err
 	}
@@ -863,32 +703,53 @@ func (w *Writer) writePosting(name, value string, offs []uint32) error {
 	}
 	w.buf2.PutBE32int(l)
 	w.buf1.PutHash(w.crc32)
-	return w.fP.Write(w.buf2.Get(), w.buf1.Get())
+	return w.f.Write(w.buf2.Get(), w.buf1.Get())
 }
 
+// writePostings writes the postings lists, sorted by label name and value.
 func (w *Writer) writePostings() error {
-	// There's padding in the tmp file, make sure it actually works.
-	if err := w.f.AddPadding(4); err != nil {
+	// The special all posting. It is a copy, because an encoder may change what it gets.
+	offsets := slices.Clone(w.offsets)
+	if err := w.writePosting("", "", offsets); err != nil {
 		return err
 	}
-	w.postingsStart = w.f.pos
 
-	// Copy temporary file into main index.
 	if err := w.fP.Flush(); err != nil {
 		return err
 	}
-	if _, err := w.fP.f.Seek(0, 0); err != nil {
-		return err
+	var (
+		runs, buf []valueRun
+		err       error
+	)
+	for _, name := range slices.Sorted(maps.Keys(w.columns)) {
+		c := w.columns[name]
+		if c.twice {
+			return fmt.Errorf("corruption detected when writing postings to index: a series has label %q twice", name)
+		}
+		if runs, buf, err = c.sortedRuns(w.fP.f, runs, buf); err != nil {
+			return err
+		}
+		// Symbol numbers are in order, so the strings will also be in order.
+		for i := 0; i < len(runs); {
+			v := runs[i].value
+			offsets = offsets[:0]
+			for ; i < len(runs) && runs[i].value == v; i++ {
+				offsets = append(offsets, w.offsets[runs[i].first:runs[i].first+runs[i].n]...)
+			}
+			value, err := w.symbols.Lookup(v)
+			if err != nil {
+				return err
+			}
+			if err := w.writePosting(name, value, offsets); err != nil {
+				return err
+			}
+		}
+		select {
+		case <-w.ctx.Done():
+			return w.ctx.Err()
+		default:
+		}
 	}
-	// Don't need to calculate a checksum, so can copy directly.
-	n, err := io.CopyBuffer(w.f.fbuf, w.fP.f, make([]byte, 1<<20))
-	if err != nil {
-		return err
-	}
-	if uint64(n) != w.fP.pos {
-		return fmt.Errorf("wrote %d bytes to posting temporary file, but only read back %d", w.fP.pos, n)
-	}
-	w.f.pos += uint64(n)
 
 	if err := w.fP.Close(); err != nil {
 		return err
