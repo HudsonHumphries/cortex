@@ -100,9 +100,22 @@ func (t *ownedSeriesTracker) remove(token uint32) {
 	s := t.stripe(token)
 	s.mtx.Lock()
 	defer s.mtx.Unlock()
-	if !decrementCount(s.extra, token) && !s.tokens.CheckedRemove(token) {
+	if !t.removeLocked(s, token) {
 		s.pendingRemove[token]++ // Its add has not run yet.
-		return
+	}
+}
+
+// removeIfTracked removes a series with token and reports whether there was one.
+func (t *ownedSeriesTracker) removeIfTracked(token uint32) bool {
+	s := t.stripe(token)
+	s.mtx.Lock()
+	defer s.mtx.Unlock()
+	return t.removeLocked(s, token)
+}
+
+func (t *ownedSeriesTracker) removeLocked(s *ownedSeriesStripe, token uint32) bool {
+	if !decrementCount(s.extra, token) && !s.tokens.CheckedRemove(token) {
+		return false
 	}
 	s.total--
 	t.tracked.Dec()
@@ -110,6 +123,7 @@ func (t *ownedSeriesTracker) remove(token uint32) {
 		s.notOwned--
 		t.notOwned.Dec()
 	}
+	return true
 }
 
 // decrementCount decrements token's count in m, reporting whether it had one.

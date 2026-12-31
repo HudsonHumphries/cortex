@@ -403,7 +403,8 @@ type userTSDB struct {
 	headQueriedSeries   *ActiveQueriedSeries
 	seriesInMetric      *metricCounter
 	labelSetCounter     *labelSetCounter
-	limiter             *Limiter
+	limiter             *Limiter              // Not set until the WAL is replayed.
+	limits              *validation.Overrides // Set before that.
 
 	instanceSeriesCount *atomic.Int64 // Shared across all userTSDB instances created by ingester.
 	instanceLimitsFn    func() *InstanceLimits
@@ -586,7 +587,7 @@ func (u *userTSDB) PreCreation(metric labels.Labels) error {
 	if err != nil {
 		return err
 	}
-	if err := u.seriesInMetric.canAddSeriesFor(u.userID, metricName); err != nil {
+	if err := u.seriesInMetric.canAddSeriesFor(u.userID, metricName); err != nil && !u.withinNarrowMetricLimit(metricName) {
 		return err
 	}
 
@@ -605,7 +606,7 @@ func (u *userTSDB) PreCreation(metric labels.Labels) error {
 func (u *userTSDB) PostCreation(metric labels.Labels) {
 	u.instanceSeriesCount.Inc()
 	if u.ownedSeries != nil {
-		u.ownedSeries.add(client.ShardByAllLabels(u.userID, metric))
+		u.ownedSeries.add(u.seriesToken(metric))
 	}
 
 	metricName, err := extract.MetricNameFromLabels(metric)
@@ -630,7 +631,7 @@ func (u *userTSDB) PostDeletion(metrics map[chunks.HeadSeriesRef]labels.Labels) 
 
 	for _, metric := range metrics {
 		if u.ownedSeries != nil {
-			u.ownedSeries.remove(client.ShardByAllLabels(u.userID, metric))
+			u.removeOwnedSeries(metric)
 		}
 		metricName, err := extract.MetricNameFromLabels(metric)
 		if err != nil {
@@ -3138,6 +3139,7 @@ func (i *Ingester) createTSDB(userID string) (*userTSDB, error) {
 		seriesInMetric:      newMetricCounter(i.limiter, i.cfg.getIgnoreSeriesLimitForMetricNamesMap()),
 		labelSetCounter:     newLabelSetCounter(i.limiter),
 		trackerCounter:      newTrackerCounter(),
+		limits:              i.limits,
 		ingestedAPISamples:  util_math.NewEWMARate(0.2, i.cfg.RateUpdatePeriod),
 		ingestedRuleSamples: util_math.NewEWMARate(0.2, i.cfg.RateUpdatePeriod),
 

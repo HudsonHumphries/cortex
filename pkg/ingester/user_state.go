@@ -79,6 +79,13 @@ func (m *metricCounter) canAddSeriesFor(userID, metric string) error {
 	return m.limiter.AssertMaxSeriesPerMetric(userID, shard.m[metric])
 }
 
+func (m *metricCounter) getSeriesCountForMetric(metric string) int {
+	shard := m.getShard(metric)
+	shard.mtx.Lock()
+	defer shard.mtx.Unlock()
+	return shard.m[metric]
+}
+
 func (m *metricCounter) increaseSeriesForMetric(metric string) {
 	shard := m.getShard(metric)
 	shard.mtx.Lock()
