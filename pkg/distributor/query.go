@@ -87,6 +87,16 @@ func (d *Distributor) GetIngestersForQuery(ctx context.Context, matchers ...*lab
 	if err != nil {
 		return ring.ReplicationSet{}, err
 	}
+	return d.ingestersForQuery(userID, time.Now(), matchers)
+}
+
+func (d *Distributor) ingestersForQuery(userID string, now time.Time, matchers []*labels.Matcher) (ring.ReplicationSet, error) {
+	if tokens := d.narrowMetricTokens(userID, now, matchers); len(tokens) > 0 {
+		// The margin is for clocks that differ, for writers that learn late of a change in the ring,
+		// and for the start of an ingester: it registers a while before it takes its tokens.
+		lookbackPeriod := d.narrowMetricsLookback(userID) + validation.NarrowMetricsMargin
+		return d.ingestersRing.GetReplicationSetForTokens(tokens, ring.Read, lookbackPeriod, now)
+	}
 
 	// If shuffle sharding is enabled we should only query ingesters which are
 	// part of the tenant's subring.
@@ -96,7 +106,7 @@ func (d *Distributor) GetIngestersForQuery(ctx context.Context, matchers ...*lab
 
 		// While there is a list of narrow metrics, series can be outside the shard.
 		if shardSize > 0 && lookbackPeriod > 0 && len(d.limits.NarrowMetrics(userID)) == 0 {
-			return d.ingestersRing.ShuffleShardWithLookback(userID, shardSize, lookbackPeriod, time.Now()).GetReplicationSetForOperation(ring.Read)
+			return d.ingestersRing.ShuffleShardWithLookback(userID, shardSize, lookbackPeriod, now).GetReplicationSetForOperation(ring.Read)
 		}
 	}
 
@@ -110,6 +120,34 @@ func (d *Distributor) GetIngestersForQuery(ctx context.Context, matchers ...*lab
 	}
 
 	return d.ingestersRing.GetReplicationSetForOperation(ring.Read)
+}
+
+// narrowMetricsLookback returns how long ago the samples of the lookback period can have been written:
+// a sample can have a timestamp that is up to CreationGracePeriod later.
+func (d *Distributor) narrowMetricsLookback(userID string) time.Duration {
+	return d.limits.ShuffleShardingIngestersLookbackPeriod(userID) + d.limits.CreationGracePeriod(userID)
+}
+
+// narrowMetricTokens returns the tokens that all series of the metric that matchers select are on, or
+// nil if some can be anywhere in the ring.
+func (d *Distributor) narrowMetricTokens(userID string, now time.Time, matchers []*labels.Matcher) []uint32 {
+	narrow := d.limits.NarrowMetrics(userID)
+	// Without a lookback period, ingesters can have series from any time before the entry. With
+	// ExtendWrites, a write can go to an instance that the ring lookup does not return.
+	if len(narrow) == 0 || d.limits.ShuffleShardingIngestersLookbackPeriod(userID) <= 0 || !d.cfg.ShardByAllLabels || d.cfg.ExtendWrites {
+		return nil
+	}
+
+	metricNameMatcher, _, ok := extract.MetricNameMatcherFromMatchers(matchers)
+	if !ok || metricNameMatcher.Type != labels.MatchEqual {
+		return nil
+	}
+
+	tokens := make([]uint32, validation.NarrowTokensForRead(narrow, metricNameMatcher.Value, now, d.narrowMetricsLookback(userID)))
+	for i := range tokens {
+		tokens[i] = ingester_client.ShardByNarrowMetric(userID, metricNameMatcher.Value, uint32(i))
+	}
+	return tokens
 }
 
 // GetIngestersForMetadata returns a replication set including all ingesters that should be queried
