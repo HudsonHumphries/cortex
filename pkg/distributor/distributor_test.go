@@ -3539,6 +3539,7 @@ type prepConfig struct {
 	shardByAllLabels             bool
 	shuffleShardEnabled          bool
 	shuffleShardSize             int
+	zoneAwarenessEnabled         bool
 	lblValuesPerIngester         int
 	lblValuesDuplicateRatio      float64
 	limits                       *validation.Limits
@@ -3600,9 +3601,13 @@ func prepare(tb testing.TB, cfg prepConfig) ([]*Distributor, []*mockIngester, []
 		}
 		ingester := fmt.Sprintf("ingester-%d", i)
 		addr := fmt.Sprintf("ip-ingester-%d", i)
+		zone := ""
+		if cfg.zoneAwarenessEnabled {
+			zone = fmt.Sprintf("zone-%d", i%3)
+		}
 		ingesterDescs[ingester] = ring.InstanceDesc{
 			Addr:                addr,
-			Zone:                "",
+			Zone:                zone,
 			State:               ring.ACTIVE,
 			Timestamp:           time.Now().Unix(),
 			RegisteredTimestamp: time.Now().Add(-2 * time.Hour).Unix(),
@@ -3633,8 +3638,9 @@ func prepare(tb testing.TB, cfg prepConfig) ([]*Distributor, []*mockIngester, []
 		KVStore: kv.Config{
 			Mock: kvStore,
 		},
-		HeartbeatTimeout:  60 * time.Minute,
-		ReplicationFactor: rf,
+		HeartbeatTimeout:     60 * time.Minute,
+		ReplicationFactor:    rf,
+		ZoneAwarenessEnabled: cfg.zoneAwarenessEnabled,
 	}, ingester.RingKey, ingester.RingKey, nil, nil)
 	require.NoError(tb, err)
 	require.NoError(tb, services.StartAndAwaitRunning(context.Background(), ingestersRing))

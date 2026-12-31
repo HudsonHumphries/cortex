@@ -596,9 +596,19 @@ func (d *Distributor) stopping(_ error) error {
 	return services.StopManagerAndAwaitStopped(context.Background(), d.subservices)
 }
 
-func (d *Distributor) tokenForLabels(userID string, labels []cortexpb.LabelAdapter) (uint32, error) {
+// tokenForLabels returns the token to route a series with. narrow are the tenant's metrics that live
+// on a few ingesters.
+func (d *Distributor) tokenForLabels(userID string, labels []cortexpb.LabelAdapter, narrow []validation.NarrowMetrics, now time.Time) (uint32, error) {
 	if d.cfg.ShardByAllLabels {
-		return ingester_client.ShardByAllLabelAdapters(userID, labels), nil
+		token := ingester_client.ShardByAllLabelAdapters(userID, labels)
+		if len(narrow) == 0 {
+			return token, nil
+		}
+		unsafeMetricName, err := extract.UnsafeMetricNameFromLabelAdapters(labels)
+		if err != nil {
+			return token, nil // A series without a name is of no narrow metric.
+		}
+		return ingester_client.SeriesToken(userID, unsafeMetricName, token, validation.NarrowTokensForWrite(narrow, unsafeMetricName, now)), nil
 	}
 
 	unsafeMetricName, err := extract.UnsafeMetricNameFromLabelAdapters(labels)
@@ -873,7 +883,7 @@ func (d *Distributor) Push(ctx context.Context, req *cortexpb.WriteRequest) (*co
 
 	// Obtain a subring if required.
 	if d.cfg.ShardingStrategy == util.ShardingStrategyShuffle {
-		subRing = d.ingestersRing.ShuffleShard(userID, limits.IngestionTenantShardSize)
+		subRing = d.ingestersRing.ShuffleShard(userID, limits.IngestionShardSize(time.Now()))
 	}
 
 	keys := append(seriesKeys, metadataKeys...)
@@ -1086,6 +1096,7 @@ func (d *Distributor) prepareSeriesKeys(ctx context.Context, req *cortexpb.Write
 	// For each timeseries, compute a hash to distribute across ingesters;
 	// check each sample and discard if outside limits.
 	skipLabelNameValidation := d.cfg.SkipLabelNameValidation || req.GetSkipLabelNameValidation()
+	now := time.Now()
 	for i := range req.Timeseries {
 		ts := &req.Timeseries[i]
 		if len(ts.Labels) == 0 {
@@ -1190,7 +1201,7 @@ func (d *Distributor) prepareSeriesKeys(ctx context.Context, req *cortexpb.Write
 
 		// Generate the sharding token based on the series labels without the HA replica
 		// label and dropped labels (if any)
-		key, err := d.tokenForLabels(userID, ts.Labels)
+		key, err := d.tokenForLabels(userID, ts.Labels, limits.NarrowMetrics, now)
 		if err != nil {
 			return nil, nil, nil, nil, 0, 0, 0, 0, nil, err
 		}

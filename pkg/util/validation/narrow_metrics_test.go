@@ -100,3 +100,14 @@ func TestNarrowMetrics_Tokens(t *testing.T) {
 		})
 	}
 }
+
+func TestNarrowMetrics_ShardSize(t *testing.T) {
+	now := time.Now()
+	limits := Limits{IngestionTenantShardSize: 10}
+	require.Equal(t, 10, NewOverrides(limits, nil).IngestionTenantShardSize("user"))
+	limits.NarrowMetrics = []NarrowMetrics{{From: now.Add(-time.Hour), Until: now.Add(time.Hour)}, {From: now.Add(2 * time.Hour)}}
+	require.Zero(t, NewOverrides(limits, nil).IngestionTenantShardSize("user"))
+	for after, want := range map[time.Duration]int{-2 * time.Hour: 10, 0: 0, time.Hour: 10, 2 * time.Hour: 0} {
+		require.Equal(t, want, limits.IngestionShardSize(now.Add(after)), after)
+	}
+}

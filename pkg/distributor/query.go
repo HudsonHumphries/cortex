@@ -94,7 +94,8 @@ func (d *Distributor) GetIngestersForQuery(ctx context.Context, matchers ...*lab
 		shardSize := d.limits.IngestionTenantShardSize(userID)
 		lookbackPeriod := d.limits.ShuffleShardingIngestersLookbackPeriod(userID)
 
-		if shardSize > 0 && lookbackPeriod > 0 {
+		// While there is a list of narrow metrics, series can be outside the shard.
+		if shardSize > 0 && lookbackPeriod > 0 && len(d.limits.NarrowMetrics(userID)) == 0 {
 			return d.ingestersRing.ShuffleShardWithLookback(userID, shardSize, lookbackPeriod, time.Now()).GetReplicationSetForOperation(ring.Read)
 		}
 	}
@@ -125,7 +126,8 @@ func (d *Distributor) GetIngestersForMetadata(ctx context.Context) (ring.Replica
 		shardSize := d.limits.IngestionTenantShardSize(userID)
 		lookbackPeriod := d.limits.ShuffleShardingIngestersLookbackPeriod(userID)
 
-		if shardSize > 0 && lookbackPeriod > 0 {
+		// While there is a list of narrow metrics, series can be outside the shard.
+		if shardSize > 0 && lookbackPeriod > 0 && len(d.limits.NarrowMetrics(userID)) == 0 {
 			return d.ingestersRing.ShuffleShardWithLookback(userID, shardSize, lookbackPeriod, time.Now()).GetReplicationSetForOperation(ring.Read)
 		}
 	}

@@ -9,6 +9,7 @@ import (
 	"maps"
 	"math"
 	"regexp"
+	"slices"
 	"strings"
 	"text/template"
 	"time"
@@ -1026,9 +1027,19 @@ func (o *Overrides) NarrowMetrics(userID string) []NarrowMetrics {
 	return o.GetOverridesForUser(userID).NarrowMetrics
 }
 
-// IngestionTenantShardSize returns the ingesters shard size for a given user.
+// IngestionTenantShardSize returns the ingesters shard size that writes of a given user use now.
 func (o *Overrides) IngestionTenantShardSize(userID string) int {
-	return o.GetOverridesForUser(userID).IngestionTenantShardSize
+	return o.GetOverridesForUser(userID).IngestionShardSize(time.Now())
+}
+
+// IngestionShardSize returns the ingesters shard size that writes use at now, or 0 for all ingesters.
+// While metrics are narrow it is all: queries find in the ring which ingesters got the writes for a
+// token, and the ring does not show when a smaller shard changed.
+func (l *Limits) IngestionShardSize(now time.Time) int {
+	if slices.ContainsFunc(l.NarrowMetrics, func(n NarrowMetrics) bool { return n.activeAt(now) }) {
+		return 0
+	}
+	return l.IngestionTenantShardSize
 }
 
 // CompactorBlocksRetentionPeriod returns the retention period for a given user.
