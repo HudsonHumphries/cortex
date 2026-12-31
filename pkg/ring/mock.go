@@ -44,6 +44,11 @@ func (r *RingMock) GetReplicationSetForOperation(op Operation) (ReplicationSet, 
 	return args.Get(0).(ReplicationSet), args.Error(1)
 }
 
+func (r *RingMock) GetReplicationSetForTokens(tokens []uint32, op Operation, lookbackPeriod time.Duration, now time.Time) (ReplicationSet, error) {
+	args := r.Called(tokens, op, lookbackPeriod, now)
+	return args.Get(0).(ReplicationSet), args.Error(1)
+}
+
 func (r *RingMock) ReplicationFactor() int {
 	return 0
 }

@@ -61,6 +61,12 @@ type ReadRing interface {
 	// the input operation.
 	GetReplicationSetForOperation(op Operation) (ReplicationSet, error)
 
+	// GetReplicationSetForTokens is like GetReplicationSetForOperation, but returns only the
+	// instances that writes for any of tokens can have gone to since "now - lookbackPeriod", if the
+	// writes did not extend the replica set. It returns all instances if it can't tell. It is for the
+	// whole ring: a subring can change without any of its instances being new.
+	GetReplicationSetForTokens(tokens []uint32, op Operation, lookbackPeriod time.Duration, now time.Time) (ReplicationSet, error)
+
 	ReplicationFactor() int
 
 	// InstancesCount returns the number of instances in the ring.
@@ -599,12 +605,86 @@ func (r *Ring) GetReplicationSetForOperation(op Operation) (ReplicationSet, erro
 		return ReplicationSet{}, ErrEmptyRing
 	}
 
+	return r.replicationSetFor(r.ringDesc.Ingesters, op)
+}
+
+// GetReplicationSetForTokens implements ReadRing.
+func (r *Ring) GetReplicationSetForTokens(tokens []uint32, op Operation, lookbackPeriod time.Duration, now time.Time) (ReplicationSet, error) {
+	r.mtx.RLock()
+	defer r.mtx.RUnlock()
+
+	if r.ringDesc == nil || len(r.ringTokens) == 0 {
+		return ReplicationSet{}, ErrEmptyRing
+	}
+
+	// A token has one owner in each zone only if there is a zone for every replica.
+	if !r.cfg.ZoneAwarenessEnabled || len(r.ringZones) < r.cfg.ReplicationFactor {
+		return r.replicationSetFor(r.ringDesc.Ingesters, op)
+	}
+
+	lookbackUntil := now.Add(-lookbackPeriod).Unix()
+	owners := make(map[string]InstanceDesc, len(tokens)*len(r.ringZones))
+
+	// An instance that renewed its tokens can hold data of tokens that it no longer has.
+	for _, instanceID := range r.ringRenewedInstances {
+		if instance := r.ringDesc.Ingesters[instanceID]; instance.RenewedTimestamp >= lookbackUntil {
+			owners[instanceID] = instance
+		}
+	}
+
+	for zone, zoneTokens := range r.ringTokensByZone {
+		for _, token := range tokens {
+			found, err := r.addOwners(owners, zone, zoneTokens, token, lookbackUntil)
+			if err != nil {
+				return ReplicationSet{}, err
+			}
+			if !found {
+				return r.replicationSetFor(r.ringDesc.Ingesters, op)
+			}
+		}
+	}
+
+	return r.replicationSetFor(owners, op)
+}
+
+// maxOwnersWalk is how many tokens addOwners looks at. It needs more only while nearly all instances
+// of a zone are new, for example in a new cluster. It would then go around the ring for every query.
+const maxOwnersWalk = 100
+
+// addOwners adds to owners the instances of a zone that writes for token can have gone to since
+// lookbackUntil, in unix seconds. It returns false if it gave up. It must be called with r.mtx held.
+func (r *Ring) addOwners(owners map[string]InstanceDesc, zone string, zoneTokens []uint32, token uint32, lookbackUntil int64) (bool, error) {
+	start := searchToken(zoneTokens, token)
+	for i := range min(len(zoneTokens), maxOwnersWalk) {
+		info, ok := r.ringInstanceByToken[zoneTokens[(start+i)%len(zoneTokens)]]
+		if !ok {
+			// This should never happen unless a bug in the ring code.
+			return false, ErrInconsistentTokensInfo
+		}
+		if info.Zone != zone {
+			continue // Two zones have this token, and writes take it for the other one.
+		}
+		instance := r.ringDesc.Ingesters[info.InstanceID]
+		owners[info.InstanceID] = instance
+
+		// Writes skip a READONLY instance, and before a new instance came they went to the next one,
+		// so go on. An instance that stops being READONLY registers again, so it counts as new.
+		if instance.State != READONLY && max(instance.RegisteredTimestamp, instance.RenewedTimestamp) < lookbackUntil {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// replicationSetFor returns which of the given instances to use for op, and how many of them may
+// fail. It must be called with r.mtx held.
+func (r *Ring) replicationSetFor(instances map[string]InstanceDesc, op Operation) (ReplicationSet, error) {
 	// Build the initial replication set, excluding unhealthy instances.
-	healthyInstances := make([]InstanceDesc, 0, len(r.ringDesc.Ingesters))
+	healthyInstances := make([]InstanceDesc, 0, len(instances))
 	zoneFailures := make(map[string]struct{})
 	storageLastUpdate := r.lastUpdateTime()
 
-	for _, instance := range r.ringDesc.Ingesters {
+	for _, instance := range instances {
 		if r.IsHealthy(&instance, op, storageLastUpdate) {
 			healthyInstances = append(healthyInstances, instance)
 		} else {
@@ -635,7 +715,7 @@ func (r *Ring) GetReplicationSetForOperation(op Operation) (ReplicationSet, erro
 			// enabled (data is replicated to RF different zones), there's no benefit in
 			// querying healthy instances from "failing zones". A zone is considered
 			// failed if there is single error.
-			filteredInstances := make([]InstanceDesc, 0, len(r.ringDesc.Ingesters))
+			filteredInstances := make([]InstanceDesc, 0, len(instances))
 			for _, instance := range healthyInstances {
 				if _, ok := zoneFailures[instance.Zone]; !ok {
 					filteredInstances = append(filteredInstances, instance)
@@ -651,7 +731,7 @@ func (r *Ring) GetReplicationSetForOperation(op Operation) (ReplicationSet, erro
 	} else {
 		// Calculate the number of required instances;
 		// ensure we always require at least RF-1 when RF=3.
-		numRequired := max(len(r.ringDesc.Ingesters), r.cfg.ReplicationFactor)
+		numRequired := max(len(instances), r.cfg.ReplicationFactor)
 		// We can tolerate this many failures
 		numRequired -= r.cfg.ReplicationFactor / 2
 

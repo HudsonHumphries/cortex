@@ -62,6 +62,9 @@ func (m *mockReadRing) GetInstanceDescsForOperation(_ Operation) (map[string]Ins
 func (m *mockReadRing) GetReplicationSetForOperation(_ Operation) (ReplicationSet, error) {
 	return ReplicationSet{}, nil
 }
+func (m *mockReadRing) GetReplicationSetForTokens(_ []uint32, _ Operation, _ time.Duration, _ time.Time) (ReplicationSet, error) {
+	return ReplicationSet{}, nil
+}
 func (m *mockReadRing) ReplicationFactor() int { return 1 }
 func (m *mockReadRing) InstancesCount() int    { return 1 }
 func (m *mockReadRing) ShuffleShard(_ string, _ int) ReadRing {

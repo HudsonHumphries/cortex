@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"maps"
 	"math"
 	"math/rand"
 	"slices"
@@ -1544,6 +1545,111 @@ func TestRing_GetReplicationSetForOperation_WithZoneAwarenessEnabled(t *testing.
 				assert.Contains(t, returnAddresses, addr)
 			}
 			assert.Equal(t, len(testData.expectedAddresses), len(replicationSet.Instances))
+		})
+	}
+}
+
+func TestRing_GetReplicationSetForTokens(t *testing.T) {
+	const lookbackPeriod = time.Hour
+	now := time.Now()
+	recently := now.Add(-lookbackPeriod / 2).Unix()
+
+	type instances = map[string]InstanceDesc
+	change := func(f func(i *InstanceDesc), ids ...string) func(instances) {
+		return func(all instances) {
+			for _, id := range ids {
+				instance := all[id]
+				f(&instance)
+				all[id] = instance
+			}
+		}
+	}
+	register := func(i *InstanceDesc) { i.RegisteredTimestamp = recently }
+	renew := func(i *InstanceDesc) { i.RenewedTimestamp = recently }
+	readOnly := func(i *InstanceDesc) { i.State = READONLY }
+	fail := func(i *InstanceDesc) { i.Timestamp = now.Add(-time.Hour).Unix() }
+	shareToken := func(i *InstanceDesc) { i.Tokens = []uint32{200} }
+	registerWithManyTokens := func(i *InstanceDesc) {
+		register(i)
+		i.Tokens = nil
+		for token := range uint32(maxOwnersWalk + 10) {
+			i.Tokens = append(i.Tokens, 180+token)
+		}
+	}
+
+	// Four instances per zone. a1 has the tokens 100 and 500, a2 has 200, a3 has 300, a4 has 400. The
+	// tokens in zone b are higher by 1, those in zone c by 2.
+	all := []string{"a1", "a2", "a3", "a4", "b1", "b2", "b3", "b4", "c1", "c2", "c3", "c4"}
+
+	for name, tc := range map[string]struct {
+		tokens              []uint32
+		change              func(instances)
+		noZoneAwareness     bool
+		want                []string
+		wantErr             error
+		maxErrors           int
+		maxUnavailableZones int
+	}{
+		"one token":                     {tokens: []uint32{150}, want: []string{"a2", "b2", "c2"}, maxUnavailableZones: 1},
+		"two tokens":                    {tokens: []uint32{150, 350}, want: []string{"a2", "a4", "b2", "b4", "c2", "c4"}, maxUnavailableZones: 1},
+		"after the last token":          {tokens: []uint32{600}, want: []string{"a1", "b1", "c1"}, maxUnavailableZones: 1},
+		"new owner":                     {tokens: []uint32{150}, change: change(register, "a2"), want: []string{"a2", "a3", "b2", "c2"}, maxUnavailableZones: 1},
+		"two new owners in a row":       {tokens: []uint32{150}, change: change(register, "a2", "a3"), want: []string{"a2", "a3", "a4", "b2", "c2"}, maxUnavailableZones: 1},
+		"read-only owner":               {tokens: []uint32{150}, change: change(readOnly, "a2"), want: []string{"a2", "a3", "b2", "c2"}, maxUnavailableZones: 1},
+		"owner with renewed tokens":     {tokens: []uint32{150}, change: change(renew, "a2"), want: []string{"a2", "a3", "b2", "c2"}, maxUnavailableZones: 1},
+		"renewed tokens elsewhere":      {tokens: []uint32{150}, change: change(renew, "a4"), want: []string{"a2", "a4", "b2", "c2"}, maxUnavailableZones: 1},
+		"only new instances":            {tokens: []uint32{150}, change: change(register, all...), want: all, maxUnavailableZones: 1},
+		"no old owner in reach":         {tokens: []uint32{150}, change: change(registerWithManyTokens, "a2"), want: all, maxUnavailableZones: 1},
+		"unhealthy owner":               {tokens: []uint32{150}, change: change(fail, "a2"), want: []string{"b2", "c2"}},
+		"unhealthy instances elsewhere": {tokens: []uint32{150}, change: change(fail, "a1", "b1"), want: []string{"a2", "b2", "c2"}, maxUnavailableZones: 1},
+		"unhealthy owners in two zones": {tokens: []uint32{150}, change: change(fail, "a2", "b2"), wantErr: ErrTooManyUnhealthyInstances},
+		"token of two zones":            {tokens: []uint32{150}, change: change(shareToken, "a2", "b2"), want: []string{"a3", "b2", "c2"}, maxUnavailableZones: 1},
+		"fewer zones than replicas": {tokens: []uint32{150}, change: func(all instances) {
+			maps.DeleteFunc(all, func(_ string, i InstanceDesc) bool { return i.Zone == "c" })
+		}, want: all[:8], maxUnavailableZones: 1},
+		"no zone awareness": {tokens: []uint32{150}, noZoneAwareness: true, want: all, maxErrors: 1},
+		"empty ring":        {tokens: []uint32{150}, change: func(all instances) { clear(all) }, wantErr: ErrEmptyRing},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ringDesc := &Desc{Ingesters: instances{}}
+			for zone, letter := range []string{"a", "b", "c"} {
+				for i := 1; i <= 4; i++ {
+					id := fmt.Sprintf("%s%d", letter, i)
+					instance := InstanceDesc{Addr: id, Zone: letter, State: ACTIVE, Timestamp: now.Unix(), Tokens: []uint32{uint32(100*i + zone)}}
+					if i == 1 {
+						instance.Tokens = append(instance.Tokens, uint32(500+zone))
+					}
+					ringDesc.Ingesters[id] = instance
+				}
+			}
+			if tc.change != nil {
+				tc.change(ringDesc.Ingesters)
+			}
+			ring := Ring{
+				cfg:                  Config{HeartbeatTimeout: time.Minute, ZoneAwarenessEnabled: !tc.noZoneAwareness, ReplicationFactor: 3},
+				ringDesc:             ringDesc,
+				ringTokens:           ringDesc.GetTokens(),
+				ringTokensByZone:     ringDesc.getTokensByZone(),
+				ringInstanceByToken:  ringDesc.getTokensInfo(),
+				ringRenewedInstances: ringDesc.getRenewedInstances(),
+				ringZones:            getZones(ringDesc.getTokensByZone()),
+				strategy:             NewDefaultReplicationStrategy(),
+				KVClient:             &MockClient{},
+			}
+
+			set, err := ring.GetReplicationSetForTokens(tc.tokens, Read, lookbackPeriod, now)
+			require.ErrorIs(t, err, tc.wantErr)
+			assert.ElementsMatch(t, tc.want, set.GetAddresses())
+			assert.Equal(t, tc.maxErrors, set.MaxErrors)
+			assert.Equal(t, tc.maxUnavailableZones, set.MaxUnavailableZones)
+			if tc.wantErr != nil {
+				return
+			}
+			for _, token := range tc.tokens {
+				written, err := ring.Get(token, WriteNoExtend, nil, nil, nil)
+				require.NoError(t, err)
+				assert.Subset(t, set.GetAddresses(), written.GetAddresses(), "a write goes to an instance that is not in the set")
+			}
 		})
 	}
 }
