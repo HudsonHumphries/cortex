@@ -59,6 +59,29 @@
       },
       "type": "object"
     },
+    "NarrowMetrics": {
+      "properties": {
+        "from": {
+          "description": "When distributors start to write these metrics to a few ingesters. Set it at least 10 minutes ahead, so that every process has loaded the entry by then. Otherwise queries can miss samples. Queries ask only these ingesters once -limits.shuffle-sharding-ingesters-lookback-period, -validation.create-grace-period and 10 more minutes have passed.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "metric_hashes": {
+          "description": "The metric names, each as its 32-bit FNV-1a hash in big-endian order, together encoded as base64. Any other metric with one of these hashes is on the list too.",
+          "type": "string"
+        },
+        "tokens": {
+          "description": "On how many ring tokens the series of each metric are. Each token belongs to one ingester per zone.",
+          "type": "number"
+        },
+        "until": {
+          "description": "When the entry ends, and distributors place its metrics like all others again unless another entry has them. Set it at least 10 minutes ahead. Change it only while the old time is also at least 10 minutes ahead; after that, let the entry end and add a new one. Keep an ended entry until the three periods described for from have passed since its end, and the ingesters have compacted the series of that time. If the entry is removed earlier, queries of a tenant with an ingestion_tenant_shard_size can miss samples, and ingesters can refuse new series: its metrics have the lower per-metric limit again, and with -ingester.owned-series-limit-enabled their old series count towards the per-user limit until the ingester restarts. If not set, the metrics stay on a few ingesters.",
+          "format": "date-time",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
     "PriorityDef": {
       "properties": {
         "priority": {
@@ -6062,6 +6085,14 @@
           "default": [],
           "description": "List of metric relabel configurations. Note that in most situations, it is more effective to use metrics relabeling directly in the Prometheus server, e.g. remote_write.write_relabel_configs.",
           "type": "string"
+        },
+        "narrow_metrics": {
+          "default": [],
+          "description": "[Experimental] Metrics whose series live on a few ingesters instead of on all of them, so that a query for one of these metrics asks only those few. Set the first list only when every component runs a version that has this setting: an older version does not start with it, not even with an empty list. Before you go back to an older version, end all entries, wait as described for until, and remove the narrow_metrics key itself. In an entry that is set, change only until. To add a metric or to give it other tokens, put a new entry before the others. While an entry is active, the tenant uses all ingesters, with the same effect on its series limits as a change of its ingestion_tenant_shard_size to 0. Each ingester allows a metric on the list the whole -ingester.max-global-series-per-metric, so a metric can reach that limit times its tokens, and more before from and after until. The global per-user limit is still divided over all ingesters, so list only metrics with far fewer series per token than an ingester's part of it. Needs -distributor.shard-by-all-labels, -distributor.zone-awareness-enabled, -distributor.extend-writes=false, the lookback period, a -runtime-config.reload-period well below 10 minutes, and ingesters that keep their tokens over a restart (-ingester.unregister-on-shutdown=false or -ingester.tokens-file-path).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "native_histogram_ingestion_burst_size": {
           "default": 0,

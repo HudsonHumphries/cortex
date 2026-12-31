@@ -152,6 +152,7 @@ type Limits struct {
 	EnforceMetadataMetricName         bool                `yaml:"enforce_metadata_metric_name" json:"enforce_metadata_metric_name"`
 	EnforceMetricName                 bool                `yaml:"enforce_metric_name" json:"enforce_metric_name"`
 	IngestionTenantShardSize          int                 `yaml:"ingestion_tenant_shard_size" json:"ingestion_tenant_shard_size"`
+	NarrowMetrics                     []NarrowMetrics     `yaml:"narrow_metrics,omitempty" json:"narrow_metrics,omitempty" doc:"nocli|description=[Experimental] Metrics whose series live on a few ingesters instead of on all of them, so that a query for one of these metrics asks only those few. Set the first list only when every component runs a version that has this setting: an older version does not start with it, not even with an empty list. Before you go back to an older version, end all entries, wait as described for until, and remove the narrow_metrics key itself. In an entry that is set, change only until. To add a metric or to give it other tokens, put a new entry before the others. While an entry is active, the tenant uses all ingesters, with the same effect on its series limits as a change of its ingestion_tenant_shard_size to 0. Each ingester allows a metric on the list the whole -ingester.max-global-series-per-metric, so a metric can reach that limit times its tokens, and more before from and after until. The global per-user limit is still divided over all ingesters, so list only metrics with far fewer series per token than an ingester's part of it. Needs -distributor.shard-by-all-labels, -distributor.zone-awareness-enabled, -distributor.extend-writes=false, the lookback period, a -runtime-config.reload-period well below 10 minutes, and ingesters that keep their tokens over a restart (-ingester.unregister-on-shutdown=false or -ingester.tokens-file-path)."`
 	MetricRelabelConfigs              []*relabel.Config   `yaml:"metric_relabel_configs,omitempty" json:"metric_relabel_configs,omitempty" doc:"nocli|description=List of metric relabel configurations. Note that in most situations, it is more effective to use metrics relabeling directly in the Prometheus server, e.g. remote_write.write_relabel_configs."`
 	MaxNativeHistogramBuckets         int                 `yaml:"max_native_histogram_buckets" json:"max_native_histogram_buckets"`
 	PromoteResourceAttributes         []string            `yaml:"promote_resource_attributes" json:"promote_resource_attributes"`
@@ -524,6 +525,10 @@ func (l *Limits) UnmarshalYAML(unmarshal func(any) error) error {
 		return err
 	}
 
+	if err := validateNarrowMetrics(l.NarrowMetrics); err != nil {
+		return err
+	}
+
 	if err := l.ActiveSeriesTrackers.Validate(); err != nil {
 		return err
 	}
@@ -555,6 +560,10 @@ func (l *Limits) UnmarshalJSON(data []byte) error {
 	}
 
 	if err := l.calculateMaxSeriesPerLabelSetId(); err != nil {
+		return err
+	}
+
+	if err := validateNarrowMetrics(l.NarrowMetrics); err != nil {
 		return err
 	}
 
@@ -1010,6 +1019,11 @@ func (o *Overrides) MaxGlobalMetadataPerMetric(userID string) int {
 // PromoteResourceAttributes returns the promote resource attributes for a given user.
 func (o *Overrides) PromoteResourceAttributes(userID string) []string {
 	return o.GetOverridesForUser(userID).PromoteResourceAttributes
+}
+
+// NarrowMetrics returns the metrics of a given user that live on a few ingesters.
+func (o *Overrides) NarrowMetrics(userID string) []NarrowMetrics {
+	return o.GetOverridesForUser(userID).NarrowMetrics
 }
 
 // IngestionTenantShardSize returns the ingesters shard size for a given user.

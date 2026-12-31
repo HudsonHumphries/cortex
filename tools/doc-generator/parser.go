@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"regexp"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/pkg/errors"
@@ -131,8 +132,8 @@ func parseConfig(block *configBlock, cfg any, flags map[uintptr]*flag.Flag, adde
 			continue
 		}
 
-		// Recursively re-iterate if it's a struct
-		if field.Type.Kind() == reflect.Struct {
+		// Recursively re-iterate if it's a struct with fields of its own
+		if field.Type.Kind() == reflect.Struct && field.Type != reflect.TypeFor[time.Time]() {
 			// Check whether the sub-block is a root config block
 			rootName, rootDesc, isRoot := isRootBlock(field.Type)
 
@@ -293,6 +294,10 @@ func getFieldType(t reflect.Type) (string, error) {
 		return "relabel_config...", nil
 	case "labels.Labels":
 		return "map of string (labelName) to string (labelValue)", nil
+	case "time.Time":
+		return "time", nil
+	case "validation.MetricHashes":
+		return "string", nil
 	}
 
 	// Fallback to auto-detection of built-in data types
